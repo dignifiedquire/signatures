@@ -8,6 +8,7 @@ use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
+#[path = "sampling/parallel.rs"]
 mod parallel;
 
 // Algorithm 13 BytesToBits

@@ -765,6 +765,7 @@ dependencies = [
  "checkct_macros",
  "ctutils",
  "hybrid-array",
+ "keccak",
  "ml-dsa",
  "module-lattice",
  "rand_core 0.10.1",
