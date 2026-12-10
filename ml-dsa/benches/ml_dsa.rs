@@ -1,19 +1,19 @@
 //! ML-DSA benchmarks.
+//!
+//! Inputs are fixed, so no RNG runs in timed loops and runs are comparable.
 
 #![allow(clippy::unwrap_used, reason = "benchmarks")]
 #![allow(missing_docs, reason = "benchmarks")]
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use ml_dsa::{
-    B32, ExpandedSigningKey, Generate, Keypair, MlDsa65, Signature, SigningKey, VerifyingKey,
-};
+use ml_dsa::{B32, ExpandedSigningKey, Keypair, MlDsa65, Signature, SigningKey, VerifyingKey};
 
 /// ML-DSA benchmarks.
 #[allow(deprecated)] // TODO(tarcieri): stop using expanded signing keys
 fn criterion_benchmark(c: &mut Criterion) {
-    let xi = B32::generate();
-    let m = B32::generate();
-    let ctx = B32::generate();
+    let xi = B32::from([0x5a; 32]);
+    let m = B32::from([0xa5; 32]);
+    let ctx = B32::from([0x3c; 32]);
 
     let kp = SigningKey::<MlDsa65>::from_seed(&xi);
     let sk = kp.expanded_key();
@@ -27,15 +27,20 @@ fn criterion_benchmark(c: &mut Criterion) {
     // Key generation
     c.bench_function("keygen", |b| {
         b.iter(|| {
-            let kp = SigningKey::<MlDsa65>::generate();
+            let kp = SigningKey::<MlDsa65>::from_seed(&xi);
             let _sk_bytes = kp.expanded_key().to_expanded();
             let _vk_bytes = kp.verifying_key().encode();
         });
     });
 
-    // Signing
+    // Signing. The number of rejections depends on the message, so each iteration signs the
+    // next message of a fixed sequence and the mean converges to the expected cost.
     c.bench_function("sign", |b| {
+        let mut m = m;
+        let mut counter = 0u64;
         b.iter(|| {
+            counter += 1;
+            m[..8].copy_from_slice(&counter.to_le_bytes());
             let sk = ExpandedSigningKey::<MlDsa65>::from_expanded(&sk_bytes);
             let _sig = sk.sign_deterministic(&m, &ctx);
         });
