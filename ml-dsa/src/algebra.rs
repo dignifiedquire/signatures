@@ -1,5 +1,6 @@
 use core::ops::Mul;
-use ctutils::{CtEq, CtGt, CtLt, CtSelect};
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+use ctutils::{Choice, CtSelect};
 use hybrid_array::{
     Array, ArraySize,
     typenum::{Shleft, U1, U13, Unsigned},
@@ -62,10 +63,70 @@ fn div_rem<M: Unsigned>(x: u32) -> (u32, u32) {
     let product = <i32 as Lane>::widening_mul(x.cast_signed(), reciprocal.cast_signed());
     let quotient: u32 = Truncate::truncate(product.cast_unsigned() >> SHIFT);
     let remainder = x - montgomery::wrapping_mul_u32(quotient, m);
-    let correct = !remainder.ct_lt(&m);
+    // All ones where the estimate is one short.
+    let correct = !negative_mask(remainder.cast_signed() - m.cast_signed()).cast_unsigned();
+    (quotient + (correct & 1), remainder - (correct & m))
+}
+
+/// `q` as a signed integer.
+const Q: i32 = BaseField::Q.cast_signed();
+
+/// Returns all ones if `x` is negative, and zero otherwise.
+///
+/// On aarch64 and x86-64 this is a shift, so the loops over coefficients vectorize. Compilers
+/// for targets without a conditional move turn such a mask back into a branch, so every other
+/// target takes the mask from `ctutils`.
+#[allow(
+    clippy::inline_always,
+    reason = "the loops over coefficients vectorize"
+)]
+#[inline(always)]
+fn negative_mask(x: i32) -> i32 {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        x >> 31
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let is_negative = Choice::from_u32_lsb(x.cast_unsigned() >> 31);
+        u32::ct_select(&0, &u32::MAX, is_negative).cast_signed()
+    }
+}
+
+/// Maps `(-q, q)` to `[0, q)` without a branch.
+#[allow(
+    clippy::inline_always,
+    reason = "the loops over coefficients vectorize"
+)]
+#[inline(always)]
+fn from_signed(x: i32) -> Elem {
+    Elem::new((x + (negative_mask(x) & Q)).cast_unsigned())
+}
+
+/// The larger of two values below `2^31`, without a branch.
+#[allow(
+    clippy::inline_always,
+    reason = "the loops over coefficients vectorize"
+)]
+#[inline(always)]
+fn max(a: u32, b: u32) -> u32 {
+    let is_less = negative_mask(a.cast_signed() - b.cast_signed());
+    a ^ ((a ^ b) & is_less.cast_unsigned())
+}
+
+/// Quotient and remainder of `x` by `M`, rounded to the nearest multiple: the remainder is in
+/// `(-M/2, M/2]`.
+#[allow(
+    clippy::inline_always,
+    reason = "the loops over coefficients vectorize"
+)]
+#[inline(always)]
+fn div_rem_centered<M: Unsigned>(x: u32) -> (u32, i32) {
+    let (quotient, remainder) = div_rem::<M>(x);
+    let is_upper_half = negative_mask((M::I32 >> 1) - remainder.cast_signed());
     (
-        quotient + u32::from(correct.to_u8()),
-        correct.select_u32(remainder, remainder.wrapping_sub(m)),
+        quotient + (is_upper_half & 1).cast_unsigned(),
+        remainder.cast_signed() - (is_upper_half & M::I32),
     )
 }
 
@@ -79,21 +140,18 @@ impl Decompose for Elem {
     // This implementation uses constant-time division to avoid timing side-channels.
     // The original algorithm used hardware division which has variable timing based
     // on operand values, potentially leaking secret information during signing.
+    #[allow(clippy::integer_division_remainder_used, reason = "params are public")]
     fn decompose<TwoGamma2: Unsigned>(self) -> (Elem, Elem) {
-        let r_plus = self.clone();
-        let r0 = r_plus.mod_plus_minus::<TwoGamma2>();
+        // `r1 = (r - r0) / (2 gamma2)` for the `r0` nearest to zero.
+        let (r1, r0) = div_rem_centered::<TwoGamma2>(self.0);
 
-        let diff = r_plus - r0;
-        let is_edge = diff.0.ct_eq(&(BaseField::Q - 1));
-
-        // Compute both branches unconditionally
-        let edge = (Elem::new(0), r0 - Elem::new(1));
-        let r1 = Elem::new(div_rem::<TwoGamma2>(diff.0).0);
-        let normal = (r1, r0);
-
-        let r1_out = Elem::new(u32::ct_select(&normal.0.0, &edge.0.0, is_edge));
-        let r0_out = Elem::new(u32::ct_select(&normal.1.0, &edge.1.0, is_edge));
-        (r1_out, r0_out)
+        // `r - r0 = q - 1` exactly when `r1` is the largest quotient.
+        let largest = (Q - 1) / TwoGamma2::I32;
+        let is_edge = negative_mask(largest - 1 - r1.cast_signed());
+        (
+            Elem::new(r1 & !is_edge.cast_unsigned()),
+            from_signed(r0 + is_edge),
+        )
     }
 }
 
@@ -108,13 +166,7 @@ pub(crate) trait AlgebraExt: Sized {
 
 impl AlgebraExt for Elem {
     fn mod_plus_minus<M: Unsigned>(&self) -> Self {
-        let raw_mod = Elem::new(div_rem::<M>(self.0).1);
-        let in_lower_half = !raw_mod.0.ct_gt(&(M::U32 >> 1));
-        Elem::new(u32::ct_select(
-            &(raw_mod - Elem::new(M::U32)).0,
-            &raw_mod.0,
-            in_lower_half,
-        ))
+        from_signed(div_rem_centered::<M>(self.0).1)
     }
 
     // FIPS 204 defines the infinity norm differently for signed vs. unsigned integers:
@@ -126,8 +178,9 @@ impl AlgebraExt for Elem {
     // the signed integers used in this crate, so we can safely use the unsigned version.  However,
     // since mod_plus_minus is also unsigned, we need to unwrap the "negative" values.
     fn infinity_norm(&self) -> u32 {
-        let in_lower_half = !self.0.ct_gt(&(BaseField::Q >> 1));
-        u32::ct_select(&(BaseField::Q - self.0), &self.0, in_lower_half)
+        let x = self.0.cast_signed();
+        let is_upper_half = negative_mask((Q >> 1) - x);
+        (x + (is_upper_half & (Q - 2 * x))).cast_unsigned()
     }
 
     // Algorithm 35 Power2Round
@@ -137,14 +190,10 @@ impl AlgebraExt for Elem {
     // these values using integers mod Q.  This is safe because Q is much larger than 2^13, so
     // there's no risk of overlap between positive numbers (x) and negative numbers (Q-x).
     fn power2round(&self) -> (Self, Self) {
-        type D = U13;
-        type Pow2D = Shleft<U1, D>;
+        type Pow2D = Shleft<U1, U13>;
 
-        let r_plus = self.clone();
-        let r0 = r_plus.mod_plus_minus::<Pow2D>();
-        let r1 = Elem::new((r_plus - r0).0 >> D::USIZE);
-
-        (r1, r0)
+        let (r1, r0) = div_rem_centered::<Pow2D>(self.0);
+        (Elem::new(r1), from_signed(r0))
     }
 
     // Algorithm 37 HighBits
@@ -164,10 +213,7 @@ impl AlgebraExt for Polynomial {
     }
 
     fn infinity_norm(&self) -> u32 {
-        self.0
-            .iter()
-            .map(AlgebraExt::infinity_norm)
-            .fold(0, |acc, x| u32::ct_select(&x, &acc, acc.ct_gt(&x)))
+        self.0.iter().map(AlgebraExt::infinity_norm).fold(0, max)
     }
 
     fn power2round(&self) -> (Self, Self) {
@@ -206,10 +252,7 @@ impl<K: ArraySize> AlgebraExt for Vector<K> {
     }
 
     fn infinity_norm(&self) -> u32 {
-        self.0
-            .iter()
-            .map(AlgebraExt::infinity_norm)
-            .fold(0, |acc, x| u32::ct_select(&x, &acc, acc.ct_gt(&x)))
+        self.0.iter().map(AlgebraExt::infinity_norm).fold(0, max)
     }
 
     fn power2round(&self) -> (Self, Self) {
