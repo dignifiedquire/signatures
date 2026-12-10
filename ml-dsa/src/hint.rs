@@ -78,9 +78,12 @@ where
                     let zvi = zv.0.iter();
                     let rvi = rv.0.iter();
 
-                    zvi.zip(rvi)
-                        .map(|(&z, &r)| make_hint::<P::TwoGamma2>(z, r))
-                        .collect()
+                    // Collecting would test every bit for the end of the iterator.
+                    let mut hv = Array::<bool, U256>::default();
+                    for (h, (&z, &r)) in hv.iter_mut().zip(zvi.zip(rvi)) {
+                        *h = make_hint::<P::TwoGamma2>(z, r);
+                    }
+                    hv
                 })
                 .collect(),
         ))
