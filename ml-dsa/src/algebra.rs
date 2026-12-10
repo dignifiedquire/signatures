@@ -81,7 +81,7 @@ const Q: i32 = BaseField::Q.cast_signed();
     reason = "the loops over coefficients vectorize"
 )]
 #[inline(always)]
-fn negative_mask(x: i32) -> i32 {
+pub(crate) fn negative_mask(x: i32) -> i32 {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         x >> 31
@@ -99,7 +99,7 @@ fn negative_mask(x: i32) -> i32 {
     reason = "the loops over coefficients vectorize"
 )]
 #[inline(always)]
-fn from_signed(x: i32) -> Elem {
+pub(crate) fn from_signed(x: i32) -> Elem {
     Elem::new((x + (negative_mask(x) & Q)).cast_unsigned())
 }
 
@@ -130,6 +130,50 @@ fn div_rem_centered<M: Unsigned>(x: u32) -> (u32, i32) {
     )
 }
 
+/// Algorithm 36 Decompose, as `(r1, r0)` with `r0` in `[-gamma2, gamma2]`.
+#[allow(
+    clippy::inline_always,
+    reason = "the loops over coefficients vectorize"
+)]
+#[allow(clippy::integer_division_remainder_used, reason = "params are public")]
+#[inline(always)]
+pub(crate) fn decompose_i32<TwoGamma2: Unsigned>(r: Elem) -> (i32, i32) {
+    // `r1 = (r - r0) / (2 gamma2)` for the `r0` nearest to zero.
+    let (r1, r0) = div_rem_centered::<TwoGamma2>(r.0);
+    let r1 = r1.cast_signed();
+
+    // `r - r0 = q - 1` exactly when `r1` is the largest quotient.
+    let largest = (Q - 1) / TwoGamma2::I32;
+    let is_edge = negative_mask(largest - 1 - r1);
+    (r1 & !is_edge, r0 + is_edge)
+}
+
+/// `a + b` without a selection per coefficient, so the loop vectorizes.
+pub(crate) fn add<K: ArraySize>(a: &Vector<K>, b: &Vector<K>) -> Vector<K> {
+    let sum = |(a, b): (&Polynomial, &Polynomial)| {
+        let coeffs = a.0.iter().zip(&b.0);
+        Polynomial::new(
+            coeffs
+                .map(|(a, b)| from_signed((a.0 + b.0).cast_signed() - Q))
+                .collect(),
+        )
+    };
+    Vector::new(a.0.iter().zip(&b.0).map(sum).collect())
+}
+
+/// `a - b` without a selection per coefficient, so the loop vectorizes.
+pub(crate) fn sub<K: ArraySize>(a: &Vector<K>, b: &Vector<K>) -> Vector<K> {
+    let difference = |(a, b): (&Polynomial, &Polynomial)| {
+        let coeffs = a.0.iter().zip(&b.0);
+        Polynomial::new(
+            coeffs
+                .map(|(a, b)| from_signed(a.0.cast_signed() - b.0.cast_signed()))
+                .collect(),
+        )
+    };
+    Vector::new(a.0.iter().zip(&b.0).map(difference).collect())
+}
+
 pub(crate) trait Decompose {
     fn decompose<TwoGamma2: Unsigned>(self) -> (Elem, Elem);
 }
@@ -140,18 +184,9 @@ impl Decompose for Elem {
     // This implementation uses constant-time division to avoid timing side-channels.
     // The original algorithm used hardware division which has variable timing based
     // on operand values, potentially leaking secret information during signing.
-    #[allow(clippy::integer_division_remainder_used, reason = "params are public")]
     fn decompose<TwoGamma2: Unsigned>(self) -> (Elem, Elem) {
-        // `r1 = (r - r0) / (2 gamma2)` for the `r0` nearest to zero.
-        let (r1, r0) = div_rem_centered::<TwoGamma2>(self.0);
-
-        // `r - r0 = q - 1` exactly when `r1` is the largest quotient.
-        let largest = (Q - 1) / TwoGamma2::I32;
-        let is_edge = negative_mask(largest - 1 - r1.cast_signed());
-        (
-            Elem::new(r1 & !is_edge.cast_unsigned()),
-            from_signed(r0 + is_edge),
-        )
+        let (r1, r0) = decompose_i32::<TwoGamma2>(self);
+        (Elem::new(r1.cast_unsigned()), from_signed(r0))
     }
 }
 

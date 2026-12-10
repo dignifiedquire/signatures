@@ -1,46 +1,53 @@
 use crate::{
-    algebra::{AlgebraExt, BaseField, Decompose, Elem, Polynomial, Vector},
+    algebra::{BaseField, Elem, Polynomial, Vector, decompose_i32, from_signed, negative_mask},
     param::{EncodedHint, SignatureParams},
 };
-use ctutils::{Choice, CtEq, CtGt, CtSelect};
 use hybrid_array::{
     Array,
     typenum::{U256, Unsigned},
 };
 use module_lattice::{Field, MaybeBox, Truncate};
 
+/// `q` as a signed integer.
+const Q: i32 = BaseField::Q.cast_signed();
+
 /// Algorithm 39 `MakeHint`: computes hint bit indicating whether adding `z` to `r` alters the high
 /// bits of `r`.
+#[allow(
+    clippy::inline_always,
+    reason = "the loops over coefficients vectorize"
+)]
+#[inline(always)]
 fn make_hint<TwoGamma2: Unsigned>(z: Elem, r: Elem) -> bool {
-    let r1 = r.high_bits::<TwoGamma2>();
-    let v1 = (r + z).high_bits::<TwoGamma2>();
+    let sum = (r.0 + z.0).cast_signed() - Q;
+    let v = from_signed(sum);
+
+    let (r1, _) = decompose_i32::<TwoGamma2>(r);
+    let (v1, _) = decompose_i32::<TwoGamma2>(v);
     r1 != v1
 }
 
 /// Algorithm 40 `UseHint`: returns the high bits of `r` adjusted according to hint `h`.
 ///
-/// All branches are replaced with constant-time selection to avoid
-/// leaking information about `r0` through branch timing.
+/// Uses only shifts, multiplications and masks, so there is no branch on `r0`.
+#[allow(
+    clippy::inline_always,
+    reason = "the loops over coefficients vectorize"
+)]
 #[allow(clippy::integer_division_remainder_used, reason = "params are public")]
+#[inline(always)]
 fn use_hint<TwoGamma2: Unsigned>(h: bool, r: Elem) -> Elem {
-    let m: u32 = (BaseField::Q - 1) / TwoGamma2::U32;
-    let (r1, r0) = r.decompose::<TwoGamma2>();
-    let gamma2 = TwoGamma2::U32 / 2;
+    let m = (Q - 1) / TwoGamma2::I32;
+    let (r1, r0) = decompose_i32::<TwoGamma2>(r);
 
-    // Compute both possible hint-adjusted results unconditionally
-    let r1_inc = Elem::new((r1.0 + 1) % m);
-    let r1_dec = Elem::new((r1.0 + m - 1) % m);
+    // The step is 1 for a positive r0 and -1 otherwise.
+    let is_positive = negative_mask(-r0);
+    let stepped = r1 + i32::from(h) * ((is_positive & 2) - 1);
 
-    // r0 is "positive" when r0 > 0 AND r0 <= gamma2
-    let r0_positive = !r0.0.ct_eq(&0) & !r0.0.ct_gt(&gamma2);
-    let hinted = Elem::new(u32::ct_select(&r1_dec.0, &r1_inc.0, r0_positive));
-
-    // Apply hint only when h is set
-    Elem::new(u32::ct_select(
-        &r1.0,
-        &hinted.0,
-        Choice::from_u8_lsb(u8::from(h)),
-    ))
+    // -1 wraps to m - 1, and m wraps to 0.
+    let wrapped = stepped + (negative_mask(stepped) & m);
+    let is_m = !negative_mask(wrapped - m);
+    Elem::new((wrapped - (is_m & m)).cast_unsigned())
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -165,6 +172,7 @@ where
 #[allow(clippy::integer_division_remainder_used, reason = "tests")]
 mod test {
     use super::*;
+    use crate::algebra::{AlgebraExt, Decompose};
     use crate::{MlDsa44, MlDsa65, ParameterSet};
 
     #[test]
