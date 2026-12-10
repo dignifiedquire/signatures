@@ -2,8 +2,26 @@ use crate::algebra::{BaseField, NttPolynomial, NttVector, Polynomial, Vector};
 use core::slice;
 use module_lattice::{
     ArraySize, Field, FullySplitNtt, MultiplyNtt,
-    montgomery::{self, MontgomeryField, Params, Zetas},
+    montgomery::{self, MontgomeryField, Params},
 };
+
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))
+))]
+use module_lattice::montgomery::Zetas;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[path = "ntt/neon.rs"]
+mod neon;
 
 impl MontgomeryField for BaseField {
     type Lane = i32;
@@ -18,6 +36,14 @@ impl MontgomeryField for BaseField {
 }
 
 // FIPS 204 uses zeta = 1753 and all eight butterfly layers.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))
+))]
 const ZETAS: Zetas<i32, 256> = Zetas::<i32, 256>::new(BaseField::MONTGOMERY, 1753);
 
 pub(crate) trait Ntt {
@@ -30,6 +56,18 @@ impl Ntt for Polynomial {
 
     // FIPS 204 Algorithm 41
     fn ntt(&self) -> Self::Output {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        return NttPolynomial::new(neon::ntt(&self.0));
+
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )))]
         NttPolynomial::new(montgomery::ntt(&self.0, &ZETAS))
     }
 }
@@ -53,6 +91,18 @@ impl NttInverse for NttPolynomial {
 
     // FIPS 204 Algorithm 42
     fn ntt_inverse(&self) -> Self::Output {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        return Polynomial::new(neon::ntt_inverse(&self.0));
+
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )))]
         Polynomial::new(montgomery::ntt_inverse(&self.0, &ZETAS))
     }
 }
@@ -133,6 +183,35 @@ mod test {
         let f_hat_g_hat = &f_hat * &g_hat;
         let fg_unhat = f_hat_g_hat.ntt_inverse();
         assert_eq!(fg, fg_unhat);
+    }
+
+    #[test]
+    fn ntt_matches_the_kernel() {
+        const QL: u64 = BaseField::Q as u64;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            Elem::new((state % QL) as Int)
+        };
+        let extremes = [
+            Array::from_fn(|_| Elem::new(0)),
+            Array::from_fn(|_| Elem::new(BaseField::Q - 1)),
+        ];
+        let inputs = extremes
+            .into_iter()
+            .chain((0..64).map(|_| Array::from_fn(|_| random())));
+        for input in inputs {
+            assert_eq!(
+                Polynomial::new(input).ntt().0,
+                montgomery::ntt(&input, &ZETAS)
+            );
+            assert_eq!(
+                NttPolynomial::new(input).ntt_inverse().0,
+                montgomery::ntt_inverse(&input, &ZETAS)
+            );
+        }
     }
 
     #[test]
