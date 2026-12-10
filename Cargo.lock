@@ -739,6 +739,7 @@ name = "ml-dsa"
 version = "0.1.3"
 dependencies = [
  "const-oid",
+ "cpufeatures",
  "criterion",
  "crypto-common",
  "ctutils",
@@ -761,6 +762,7 @@ name = "ml-dsa-checkct"
 version = "0.0.0"
 dependencies = [
  "checkct_macros",
+ "cpufeatures",
  "ctutils",
  "hybrid-array",
  "ml-dsa",
