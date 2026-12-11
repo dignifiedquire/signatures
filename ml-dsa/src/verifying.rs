@@ -2,7 +2,7 @@
 
 use crate::{
     B32, B64, EncodedVerifyingKey, MlDsaParams, MuBuilder, Signature,
-    algebra::{Elem, NttMatrix, NttVector, Vector},
+    algebra::{NttMatrix, NttVector, Vector, shift_left_13, sub_ntt},
     crypto::H,
     ntt::{Ntt, NttInverse},
     param::ParameterSet,
@@ -43,7 +43,7 @@ struct PrecomputedValues<P: ParameterSet> {
 
 impl<P: MlDsaParams> PrecomputedValues<P> {
     fn new(t1: &Vector<P::K>, enc: &EncodedVerifyingKey<P>, A_hat: NttMatrix<P::K, P::L>) -> Self {
-        let t1_2d_hat = (Elem::new(1 << 13) * t1).ntt();
+        let t1_2d_hat = shift_left_13(t1).ntt();
         let tr = H::default().absorb(enc).squeeze_new();
 
         Self {
@@ -120,7 +120,7 @@ impl<P: MlDsaParams> VerifyingKey<P> {
         let Az_hat = &self.precomputed_values.A_hat * &z_hat;
         let ct1_2d_hat = &c_hat * &self.precomputed_values.t1_2d_hat;
 
-        let wp_approx = (&Az_hat - &ct1_2d_hat).ntt_inverse();
+        let wp_approx = sub_ntt(&Az_hat, &ct1_2d_hat).ntt_inverse();
         let w1p = sigma.h.use_hint(&wp_approx);
 
         let w1p_tilde = P::encode_w1(&w1p);

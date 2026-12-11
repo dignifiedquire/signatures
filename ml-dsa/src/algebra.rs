@@ -174,42 +174,42 @@ fn power2round_array(x: &[Elem; 256]) -> ([u32; 256], [u32; 256]) {
     (r1, r0)
 }
 
-/// Returns `a + b` per coefficient.
-#[inline(never)]
-fn add_polynomial(a: &Polynomial, b: &Polynomial) -> Polynomial {
-    // `a + b - q` is in `[-q, q)`.
-    let mut out = [0u32; 256];
-    for ((out, a), b) in out.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
-        *out = (a.0 + b.0).wrapping_sub(BaseField::Q);
-    }
-    let mut negative = out.map(|x| (x.cast_signed() >> 31).cast_unsigned());
+/// Maps `(-q, q)` in two's complement to `[0, q)`.
+fn add_q_if_negative(mut x: [u32; 256]) -> [Elem; 256] {
+    let mut negative = x.map(|x| (x.cast_signed() >> 31).cast_unsigned());
     core::hint::black_box(&mut negative);
-    for (x, n) in out.iter_mut().zip(negative) {
+    for (x, n) in x.iter_mut().zip(negative) {
         *x = x.wrapping_add(n & BaseField::Q);
     }
-    Polynomial::new(out.map(Elem::new).into())
+    x.map(Elem::new)
+}
+
+/// Returns `a + b` per coefficient.
+#[inline(never)]
+fn add_coefficients(a: &[Elem; 256], b: &[Elem; 256]) -> [Elem; 256] {
+    // `a + b - q` is in `[-q, q)`.
+    let mut out = [0u32; 256];
+    for ((out, a), b) in out.iter_mut().zip(a).zip(b) {
+        *out = (a.0 + b.0).wrapping_sub(BaseField::Q);
+    }
+    add_q_if_negative(out)
 }
 
 /// Returns `a - b` per coefficient.
 #[inline(never)]
-fn sub_polynomial(a: &Polynomial, b: &Polynomial) -> Polynomial {
+fn sub_coefficients(a: &[Elem; 256], b: &[Elem; 256]) -> [Elem; 256] {
     let mut out = [0u32; 256];
-    for ((out, a), b) in out.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
+    for ((out, a), b) in out.iter_mut().zip(a).zip(b) {
         *out = a.0.wrapping_sub(b.0);
     }
-    let mut negative = out.map(|x| (x.cast_signed() >> 31).cast_unsigned());
-    core::hint::black_box(&mut negative);
-    for (x, n) in out.iter_mut().zip(negative) {
-        *x = x.wrapping_add(n & BaseField::Q);
-    }
-    Polynomial::new(out.map(Elem::new).into())
+    add_q_if_negative(out)
 }
 
 /// Returns `a + b` per coefficient.
 pub(crate) fn add<K: ArraySize>(a: &Vector<K>, b: &Vector<K>) -> Vector<K> {
     let mut out = Vector::<K>::default();
     for ((out, a), b) in out.0.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
-        *out = add_polynomial(a, b);
+        out.0 = add_coefficients(a.0.as_ref(), b.0.as_ref()).into();
     }
     out
 }
@@ -218,7 +218,41 @@ pub(crate) fn add<K: ArraySize>(a: &Vector<K>, b: &Vector<K>) -> Vector<K> {
 pub(crate) fn sub<K: ArraySize>(a: &Vector<K>, b: &Vector<K>) -> Vector<K> {
     let mut out = Vector::<K>::default();
     for ((out, a), b) in out.0.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
-        *out = sub_polynomial(a, b);
+        out.0 = sub_coefficients(a.0.as_ref(), b.0.as_ref()).into();
+    }
+    out
+}
+
+/// Returns `a - b` per coefficient, in the NTT domain.
+pub(crate) fn sub_ntt<K: ArraySize>(a: &NttVector<K>, b: &NttVector<K>) -> NttVector<K> {
+    let mut out = NttVector::<K>::default();
+    for ((out, a), b) in out.0.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
+        out.0 = sub_coefficients(a.0.as_ref(), b.0.as_ref()).into();
+    }
+    out
+}
+
+/// Returns `-a` per coefficient.
+pub(crate) fn negate<K: ArraySize>(a: &Vector<K>) -> Vector<K> {
+    let mut out = Vector::<K>::default();
+    for (out, a) in out.0.iter_mut().zip(a.0.iter()) {
+        *out = sub_from(0, a);
+    }
+    out
+}
+
+/// Returns `c - a` per coefficient, for `c < q`.
+pub(crate) fn sub_from(c: u32, a: &Polynomial) -> Polynomial {
+    Polynomial::new(sub_coefficients(&[Elem::new(c); 256], a.0.as_ref()).into())
+}
+
+/// Returns `2^13 a` per coefficient, for coefficients below `2^10`.
+pub(crate) fn shift_left_13<K: ArraySize>(a: &Vector<K>) -> Vector<K> {
+    let mut out = Vector::<K>::default();
+    for (out, a) in out.0.iter_mut().zip(a.0.iter()) {
+        for (out, a) in out.0.iter_mut().zip(a.0.iter()) {
+            *out = Elem::new(a.0 << 13);
+        }
     }
     out
 }
@@ -650,5 +684,41 @@ pub(crate) mod test {
                 assert_eq!(sub(&a, &b), &a - &b);
             }
         }
+    }
+
+    #[test]
+    fn mask_helpers_match_the_field_operators_for_every_field_element() {
+        let constants = [0, 1, 2, 4, 1 << 12, 1 << 17, 1 << 19, BaseField::Q - 1];
+        let mut next = 0;
+        while next < Q {
+            let a = Polynomial::new(Array::from_fn(|_| {
+                let x = next.min(Q - 1);
+                next += 1;
+                elem(x)
+            }));
+            let b = Polynomial::new(a.0.iter().map(|x| elem(Q - 1 - i64::from(x.0))).collect());
+            for c in constants {
+                let expected = Polynomial::new(a.0.iter().map(|x| Elem::new(c) - *x).collect());
+                assert_eq!(sub_from(c, &a), expected, "c = {c}");
+            }
+
+            let a_ntt = NttVector::<U1>::new(Array::from([NttPolynomial::new(a.0.clone())]));
+            let b_ntt = NttVector::<U1>::new(Array::from([NttPolynomial::new(b.0.clone())]));
+            assert_eq!(sub_ntt(&a_ntt, &b_ntt), &a_ntt - &b_ntt);
+            assert_eq!(sub_ntt(&b_ntt, &a_ntt), &b_ntt - &a_ntt);
+
+            let a = Vector::<U1>::new(Array::from([a]));
+            assert_eq!(negate(&a), -&a);
+        }
+    }
+
+    #[test]
+    fn shift_left_13_matches_the_field_product() {
+        let a = Polynomial::new(Array::from_fn(|i| {
+            Elem::new(u32::try_from(i).unwrap() * 4 + 3)
+        }));
+        let v = Vector::<U1>::new(Array::from([a]));
+        assert!(v.0.iter().flat_map(|p| p.0.iter()).any(|x| x.0 == 1023));
+        assert_eq!(shift_left_13(&v), Elem::new(1 << 13) * &v);
     }
 }
