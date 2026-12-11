@@ -4,13 +4,12 @@ use crate::{
     B32, B64, EncodedVerifyingKey, MlDsaParams, MuBuilder, Signature,
     algebra::{Elem, NttMatrix, NttVector, Vector},
     crypto::H,
-    ntt::{Ntt, NttInverse},
+    ntt::Ntt,
     param::ParameterSet,
     param::VerifyingKeySize,
     sampling::{expand_a, sample_in_ball},
 };
 use common::{Key, KeyExport, KeyInit, KeySizeUser};
-use hybrid_array::Array;
 use module_lattice::MaybeBox;
 use shake::Shake256;
 use signature::{DigestVerifier, Error, MultipartVerifier};
@@ -117,12 +116,11 @@ impl<P: MlDsaParams> VerifyingKey<P> {
 
         let z_hat = sigma.z.ntt();
         let c_hat = c.ntt();
-        let Az_hat = &self.precomputed_values.A_hat * &z_hat;
-        // Reconstruct one polynomial at a time to avoid two temporary K-vectors.
-        let mut w1p = Vector::new(Array::from_fn(|i| {
-            let ct1_2d_hat = &c_hat * &self.precomputed_values.t1_2d_hat.0[i];
-            (&Az_hat.0[i] - &ct1_2d_hat).ntt_inverse()
-        }));
+        let mut w1p = self.precomputed_values.A_hat.product_minus_scalar_inverse(
+            &z_hat,
+            &c_hat,
+            &self.precomputed_values.t1_2d_hat,
+        );
         sigma.h.use_hint(&mut w1p);
 
         let w1p_tilde = P::encode_w1(&w1p);
