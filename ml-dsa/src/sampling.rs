@@ -8,6 +8,14 @@ use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[path = "sampling/neon.rs"]
+mod neon;
+
 #[path = "sampling/parallel.rs"]
 mod parallel;
 
@@ -74,8 +82,17 @@ pub(crate) fn sample_in_ball(rho: &[u8], tau: usize) -> Polynomial {
 /// Appends the coefficients `bytes` encode to `coeffs[n..]`, and returns the new count
 /// (Algorithm 30, steps 5 to 11).
 ///
-/// May write a rejected candidate to the slot at the returned count.
-fn rej_ntt_coeffs(coeffs: &mut [Elem; 256], mut n: usize, bytes: &[u8]) -> usize {
+/// May overwrite the slots from the returned count on.
+fn rej_ntt_coeffs(coeffs: &mut [Elem; 256], n: usize, bytes: &[u8]) -> usize {
+    // The candidates come from the public seed `rho`, so which are accepted may index a table.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let (n, bytes) = neon::rej_ntt_coeffs(coeffs, n, bytes);
+
+    let mut n = n;
     // Each candidate is stored and the count advances only if it is accepted, so the loop has no
     // branch on a candidate.
     for chunk in bytes.as_chunks::<3>().0 {
@@ -374,6 +391,124 @@ mod test {
                 assert_eq!(n, expected_n, "start = {start}");
                 assert_eq!(coeffs[start..n], expected[start..n], "start = {start}");
                 assert!(coeffs[..start].iter().all(|x| x.0 == 0), "start = {start}");
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct CoeffsWithGuard {
+        coeffs: [Elem; 256],
+        guard: [Elem; 16],
+    }
+
+    fn check_rej_ntt_coeffs(bytes: &[u8]) {
+        const GUARD: Elem = Elem::new(0xa5a5_a5a5);
+
+        for start in 0..=256 {
+            let mut expected = [Elem::new(0); 256];
+            let expected_n = rej_ntt_coeffs_reference(&mut expected, start, bytes);
+
+            let mut guarded = CoeffsWithGuard {
+                coeffs: [Elem::new(0); 256],
+                guard: [GUARD; 16],
+            };
+            let n = rej_ntt_coeffs(&mut guarded.coeffs, start, bytes);
+            let CoeffsWithGuard { coeffs, guard } = guarded;
+
+            let len = bytes.len();
+            assert_eq!(n, expected_n, "start = {start}, len = {len}");
+            assert_eq!(
+                coeffs[start..n],
+                expected[start..n],
+                "start = {start}, len = {len}"
+            );
+            assert!(
+                coeffs[..start].iter().all(|x| x.0 == 0),
+                "start = {start}, len = {len}"
+            );
+            assert_eq!(guard, [GUARD; 16], "start = {start}, len = {len}");
+        }
+    }
+
+    fn candidate_bytes<const N: usize>(candidate: impl Fn(usize) -> u32) -> [u8; N] {
+        let mut bytes = [0u8; N];
+        for (i, chunk) in bytes.chunks_exact_mut(3).enumerate() {
+            let ignored_bit = (i as u32 & 1) << 23;
+            chunk.copy_from_slice(&(candidate(i) | ignored_bit).to_le_bytes()[..3]);
+        }
+        bytes
+    }
+
+    #[allow(clippy::integer_division_remainder_used, reason = "test inputs")]
+    fn accepted_candidate(i: usize) -> u32 {
+        0x01_0203 * (i as u32 + 1) % BaseField::Q
+    }
+
+    fn rejected_candidate(i: usize) -> u32 {
+        BaseField::Q + 29 * i as u32
+    }
+
+    #[test]
+    #[allow(clippy::integer_division_remainder_used, reason = "test inputs")]
+    fn rej_ntt_coeffs_at_every_lane_and_length() {
+        const LENGTHS: [usize; 19] = [
+            0, 1, 3, 23, 24, 25, 47, 48, 49, 50, 71, 72, 95, 96, 97, 168, 169, 839, 840,
+        ];
+        let largest_accepted = BaseField::Q - 1;
+        let smallest_rejected = BaseField::Q;
+        assert_eq!(largest_accepted.to_le_bytes(), [0x00, 0xe0, 0x7f, 0x00]);
+        assert_eq!(smallest_rejected.to_le_bytes(), [0x01, 0xe0, 0x7f, 0x00]);
+
+        let mut random = [0u8; 840];
+        G::default().absorb(&[3]).squeeze(&mut random);
+        let is_set = |i: usize| random[i] & 1 == 1;
+        let pick = |is_accepted: bool, i: usize| {
+            if is_accepted {
+                accepted_candidate(i)
+            } else {
+                rejected_candidate(i)
+            }
+        };
+
+        let check = |bytes: [u8; 840]| {
+            for len in LENGTHS {
+                check_rej_ntt_coeffs(&bytes[..len]);
+            }
+        };
+
+        check(random);
+        check(candidate_bytes(accepted_candidate));
+        check(candidate_bytes(rejected_candidate));
+        check(candidate_bytes(|i| pick(i % 2 == 0, i)));
+        check(candidate_bytes(|i| pick(i % 2 == 1, i)));
+        check(candidate_bytes(|i| pick(is_set(i), i)));
+        check(candidate_bytes(|i| pick(!is_set(i), i)));
+        for lane in 0..16 {
+            for edge in [largest_accepted, smallest_rejected] {
+                for others in [accepted_candidate, rejected_candidate] {
+                    check(candidate_bytes(|i| {
+                        if i % 16 == lane { edge } else { others(i) }
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rej_ntt_coeffs_with_every_pattern_of_eight() {
+        for pattern in 0..=255u8 {
+            for other in [0x00, 0xff, pattern, !pattern] {
+                for patterns in [[pattern, other], [other, pattern]] {
+                    let is_accepted = |i: usize| patterns[i / 8] >> (i % 8) & 1 == 1;
+                    let bytes: [u8; 48] = candidate_bytes(|i| {
+                        if is_accepted(i) {
+                            accepted_candidate(i)
+                        } else {
+                            rejected_candidate(i)
+                        }
+                    });
+                    check_rej_ntt_coeffs(&bytes);
+                }
             }
         }
     }
