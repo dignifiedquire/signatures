@@ -35,7 +35,7 @@ const LANE_BITS: [u32; 4] = [1, 2, 4, 8];
 
 /// The byte indices moving the lanes in the set bits of the index to the front, in order.
 ///
-/// The index `0xff` zeroes the bytes after them.
+/// The other bytes hold `0xff`, and the lookup returns zero for them.
 const FRONT: [[u8; 16]; 16] = {
     let mut out = [[0xff; 16]; 16];
     let mut mask = 0;
