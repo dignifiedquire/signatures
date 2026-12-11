@@ -106,6 +106,13 @@ const WIDE_TERMS: usize = 8;
 pub(crate) fn multiply_accumulate(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial {
     #[cfg(target_pointer_width = "64")]
     if a.len() == b.len() && a.len() <= WIDE_TERMS {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if avx2_cpuid::get() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 support was detected above.
+            return unsafe { multiply_accumulate_avx2(a, b) };
+        }
+
         return multiply_accumulate_wide(a, b);
     }
 
@@ -115,6 +122,8 @@ pub(crate) fn multiply_accumulate(a: &[NttPolynomial], b: &[NttPolynomial]) -> N
 // 32-bit targets keep the kernel, because a long multiply takes operand-dependent time on
 // Cortex-M3.
 #[cfg(target_pointer_width = "64")]
+#[allow(clippy::inline_always, reason = "the AVX2 version compiles it again")]
+#[inline(always)]
 fn multiply_accumulate_wide(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial {
     let mut sums = [0u64; 256];
     for (x, y) in a.iter().zip(b) {
@@ -125,8 +134,21 @@ fn multiply_accumulate_wide(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPoly
     NttPolynomial::new(reduce_wide(&sums).map(crate::algebra::Elem::new).into())
 }
 
+/// Compiles [`multiply_accumulate_wide`] with AVX2.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    target_pointer_width = "64"
+))]
+#[target_feature(enable = "avx2")]
+fn multiply_accumulate_avx2(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial {
+    multiply_accumulate_wide(a, b)
+}
+
 /// Returns `x mod q` for each `x < 2^49`.
 #[cfg(target_pointer_width = "64")]
+#[allow(clippy::inline_always, reason = "the AVX2 version compiles it again")]
+#[inline(always)]
 fn reduce_wide(x: &[u64; 256]) -> [u32; 256] {
     use module_lattice::Truncate;
 
