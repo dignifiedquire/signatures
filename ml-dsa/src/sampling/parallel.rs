@@ -64,7 +64,7 @@ pub(super) fn sample<'a, S: Sampler>(seed: &[u8], entries: impl Iterator<Item = 
 
     Keccak::new().with_backend(Sample {
         seed,
-        entries,
+        entries: entries.fuse(),
         sampler: PhantomData::<S>,
     });
 }
