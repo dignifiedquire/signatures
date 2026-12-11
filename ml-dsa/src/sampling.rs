@@ -79,11 +79,11 @@ pub(crate) fn sample_in_ball(rho: &[u8], tau: usize) -> Polynomial {
 /// Appends the coefficients `bytes` encode to `coeffs[n..]`, and returns the new count
 /// (Algorithm 30, steps 5 to 11).
 fn rej_ntt_coeffs(coeffs: &mut [Elem; 256], mut n: usize, bytes: &[u8]) -> usize {
-    for chunk in bytes.chunks_exact(3) {
+    for chunk in bytes.as_chunks::<3>().0 {
         if n == coeffs.len() {
             break;
         }
-        if let Some(x) = coeff_from_three_bytes([chunk[0], chunk[1], chunk[2]]) {
+        if let Some(x) = coeff_from_three_bytes(*chunk) {
             coeffs[n] = x;
             n += 1;
         }
