@@ -232,15 +232,6 @@ pub(crate) fn sub_ntt<K: ArraySize>(a: &NttVector<K>, b: &NttVector<K>) -> NttVe
     out
 }
 
-/// Returns `-a` per coefficient.
-pub(crate) fn negate<K: ArraySize>(a: &Vector<K>) -> Vector<K> {
-    let mut out = Vector::<K>::default();
-    for (out, a) in out.0.iter_mut().zip(a.0.iter()) {
-        *out = sub_from(0, a);
-    }
-    out
-}
-
 /// Returns `c - a` per coefficient, for `c < q`.
 pub(crate) fn sub_from(c: u32, a: &Polynomial) -> Polynomial {
     Polynomial::new(sub_coefficients(&[Elem::new(c); 256], a.0.as_ref()).into())
@@ -257,6 +248,21 @@ pub(crate) fn shift_left_13<K: ArraySize>(a: &Vector<K>) -> Vector<K> {
     out
 }
 
+/// Returns Algorithm 36 `Decompose` per coefficient, as the high and the low bits.
+pub(crate) fn decompose<K: ArraySize, TwoGamma2: Unsigned>(
+    r: &Vector<K>,
+) -> (Vector<K>, Vector<K>) {
+    let mut r1 = Vector::<K>::default();
+    let mut r0 = Vector::<K>::default();
+    for ((r1, r0), r) in r1.0.iter_mut().zip(r0.0.iter_mut()).zip(r.0.iter()) {
+        let (high, low) = decompose_array::<TwoGamma2>(r.0.as_ref());
+        r1.0 = high.map(Elem::new).into();
+        r0.0 = low.map(Elem::new).into();
+    }
+    (r1, r0)
+}
+
+#[allow(dead_code, reason = "the tests and the checkct driver use it")]
 pub(crate) trait Decompose {
     fn decompose<TwoGamma2: Unsigned>(self) -> (Elem, Elem);
 }
@@ -290,7 +296,9 @@ pub(crate) trait AlgebraExt: Sized {
     fn mod_plus_minus<M: Unsigned>(&self) -> Self;
     fn infinity_norm(&self) -> Int;
     fn power2round(&self) -> (Self, Self);
+    #[allow(dead_code, reason = "the tests and the checkct driver use it")]
     fn high_bits<TwoGamma2: Unsigned>(&self) -> Self;
+    #[allow(dead_code, reason = "the tests and the checkct driver use it")]
     fn low_bits<TwoGamma2: Unsigned>(&self) -> Self;
 }
 
@@ -706,9 +714,6 @@ pub(crate) mod test {
             let b_ntt = NttVector::<U1>::new(Array::from([NttPolynomial::new(b.0.clone())]));
             assert_eq!(sub_ntt(&a_ntt, &b_ntt), &a_ntt - &b_ntt);
             assert_eq!(sub_ntt(&b_ntt, &a_ntt), &b_ntt - &a_ntt);
-
-            let a = Vector::<U1>::new(Array::from([a]));
-            assert_eq!(negate(&a), -&a);
         }
     }
 
