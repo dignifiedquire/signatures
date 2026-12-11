@@ -18,16 +18,11 @@ fn bit_set(z: &[u8], i: usize) -> bool {
     z[byte_index] & (1 << bit_index) != 0
 }
 
-// Algorithm 14 CoeffFromThreeBytes
-fn coeff_from_three_bytes(b: [u8; 3]) -> Option<Elem> {
-    let b0: Int = b[0].into();
-    let b1: Int = b[1].into();
-    let b2: Int = b[2].into();
-
-    let b2p = if b2 > 127 { b2 - 128 } else { b2 };
-
-    let z = (b2p << 16) + (b1 << 8) + b0;
-    (z < BaseField::Q).then_some(Elem::new(z))
+// Algorithm 14 CoeffFromThreeBytes, as the 23-bit candidate and whether it is accepted.
+fn coeff_from_three_bytes(b: [u8; 3]) -> (Int, bool) {
+    let [b0, b1, b2] = b.map(Int::from);
+    let z = ((b2 & 127) << 16) | (b1 << 8) | b0;
+    (z, z < BaseField::Q)
 }
 
 // Algorithm 15 CoeffFromHalfByte, as the coefficient and whether `b` is accepted.
@@ -78,15 +73,18 @@ pub(crate) fn sample_in_ball(rho: &[u8], tau: usize) -> Polynomial {
 
 /// Appends the coefficients `bytes` encode to `coeffs[n..]`, and returns the new count
 /// (Algorithm 30, steps 5 to 11).
+///
+/// May write a rejected candidate to the slot at the returned count.
 fn rej_ntt_coeffs(coeffs: &mut [Elem; 256], mut n: usize, bytes: &[u8]) -> usize {
+    // Each candidate is stored and the count advances only if it is accepted, so the loop has no
+    // branch on a candidate.
     for chunk in bytes.as_chunks::<3>().0 {
-        if n == coeffs.len() {
+        let Some(slot) = coeffs.get_mut(n) else {
             break;
-        }
-        if let Some(x) = coeff_from_three_bytes(*chunk) {
-            coeffs[n] = x;
-            n += 1;
-        }
+        };
+        let (z, is_accepted) = coeff_from_three_bytes(*chunk);
+        *slot = Elem::new(z);
+        n += usize::from(is_accepted);
     }
     n
 }
@@ -331,6 +329,53 @@ mod test {
             }
         }
         n
+    }
+
+    fn rej_ntt_coeffs_reference(coeffs: &mut [Elem; 256], mut n: usize, bytes: &[u8]) -> usize {
+        for chunk in bytes.chunks_exact(3) {
+            let b2 = u32::from(chunk[2] % 128);
+            let z = (b2 << 16) + (u32::from(chunk[1]) << 8) + u32::from(chunk[0]);
+            if z < BaseField::Q && n < 256 {
+                coeffs[n] = Elem::new(z);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn rej_ntt_coeffs_from_every_count() {
+        let mut random = [0u8; 840];
+        G::default().absorb(&[2]).squeeze(&mut random);
+        let largest_accepted = [0x00, 0xe0, 0x7f];
+        let smallest_rejected = [0x01, 0xe0, 0x7f];
+        let with_prefix = |candidate: [u8; 3], count: usize| {
+            let mut bytes = random;
+            for chunk in bytes.chunks_exact_mut(3).take(count) {
+                chunk.copy_from_slice(&candidate);
+            }
+            bytes
+        };
+
+        for bytes in [
+            random,
+            with_prefix(largest_accepted, 40),
+            with_prefix(smallest_rejected, 40),
+            with_prefix([0xff; 3], 280),
+            with_prefix([0x80, 0x80, 0x80], 280),
+        ] {
+            for start in 0..=256 {
+                let mut expected = [Elem::new(0); 256];
+                let expected_n = rej_ntt_coeffs_reference(&mut expected, start, &bytes);
+
+                let mut coeffs = [Elem::new(0); 256];
+                let n = rej_ntt_coeffs(&mut coeffs, start, &bytes);
+
+                assert_eq!(n, expected_n, "start = {start}");
+                assert_eq!(coeffs[start..n], expected[start..n], "start = {start}");
+                assert!(coeffs[..start].iter().all(|x| x.0 == 0), "start = {start}");
+            }
+        }
     }
 
     #[test]
