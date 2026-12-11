@@ -94,6 +94,13 @@ pub(crate) fn multiply_accumulate(a: &[NttPolynomial], b: &[NttPolynomial]) -> N
 #[cfg(target_pointer_width = "64")]
 fn multiply_accumulate_wide(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial {
     let mut sums = [0u64; 256];
+    if let ([x], [y]) = (a, b) {
+        // A single product is written once, with nothing to add to.
+        for ((sum, x), y) in sums.iter_mut().zip(&x.0).zip(&y.0) {
+            *sum = u64::from(x.0) * u64::from(y.0);
+        }
+        return NttPolynomial::new(reduce_wide(&sums).map(crate::algebra::Elem::new).into());
+    }
     for (x, y) in a.iter().zip(b) {
         for ((sum, x), y) in sums.iter_mut().zip(&x.0).zip(&y.0) {
             *sum += u64::from(x.0) * u64::from(y.0);
