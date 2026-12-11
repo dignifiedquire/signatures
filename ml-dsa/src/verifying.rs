@@ -2,7 +2,7 @@
 
 use crate::{
     B32, B64, EncodedVerifyingKey, MlDsaParams, MuBuilder, Signature,
-    algebra::{NttMatrix, NttVector, Vector, shift_left_13, sub_ntt},
+    algebra::{NttMatrix, NttVector, Vector, shift_left_13, sub_assign_ntt},
     crypto::H,
     ntt::{Ntt, NttInverse},
     param::ParameterSet,
@@ -43,7 +43,9 @@ struct PrecomputedValues<P: ParameterSet> {
 
 impl<P: MlDsaParams> PrecomputedValues<P> {
     fn new(t1: &Vector<P::K>, enc: &EncodedVerifyingKey<P>, A_hat: NttMatrix<P::K, P::L>) -> Self {
-        let t1_2d_hat = shift_left_13(t1).ntt();
+        let mut t1_2d = t1.clone();
+        shift_left_13(&mut t1_2d);
+        let t1_2d_hat = t1_2d.ntt();
         let tr = H::default().absorb(enc).squeeze_new();
 
         Self {
@@ -117,10 +119,11 @@ impl<P: MlDsaParams> VerifyingKey<P> {
 
         let z_hat = sigma.z.ntt();
         let c_hat = c.ntt();
-        let Az_hat = &self.precomputed_values.A_hat * &z_hat;
+        let mut Az_hat = &self.precomputed_values.A_hat * &z_hat;
         let ct1_2d_hat = &c_hat * &self.precomputed_values.t1_2d_hat;
 
-        let wp_approx = sub_ntt(&Az_hat, &ct1_2d_hat).ntt_inverse();
+        sub_assign_ntt(&mut Az_hat, &ct1_2d_hat);
+        let wp_approx = Az_hat.ntt_inverse();
         let w1p = sigma.h.use_hint(&wp_approx);
 
         let w1p_tilde = P::encode_w1(&w1p);

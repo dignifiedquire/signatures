@@ -61,7 +61,8 @@ where
             acc | (b.0.wrapping_sub(w.0) & w.0.wrapping_sub(lower))
         });
         assert!(out_of_range >> 31 == 0);
-        let to_encode = sub_from(b.0, self);
+        let mut to_encode = self.clone();
+        sub_from(b.0, &mut to_encode);
         Encode::<RangeEncodingBits<A, B>>::encode(&to_encode)
     }
 
@@ -69,7 +70,7 @@ where
     fn unpack(enc: &RangeEncodedPolynomial<A, B>) -> Self {
         let a = Elem::new(RangeMin::<A, B>::U32);
         let b = Elem::new(RangeMax::<A, B>::U32);
-        let decoded: Self = Encode::<RangeEncodingBits<A, B>>::decode(enc);
+        let mut decoded: Self = Encode::<RangeEncodingBits<A, B>>::decode(enc);
 
         let bound = (a + b).0;
         let out_of_range = decoded
@@ -77,7 +78,8 @@ where
             .iter()
             .fold(0, |acc, z| acc | bound.wrapping_sub(z.0));
         assert!(out_of_range >> 31 == 0);
-        sub_from(b.0, &decoded)
+        sub_from(b.0, &mut decoded);
+        decoded
     }
 }
 
