@@ -322,11 +322,11 @@ mod test {
     ) -> usize {
         for byte in bytes {
             for half in [byte & 0x0F, byte >> 4] {
-                if let Some(z) = coeff_from_half_byte_reference(half, eta) {
-                    if n < 256 {
-                        coeffs[n] = z;
-                        n += 1;
-                    }
+                if let Some(z) = coeff_from_half_byte_reference(half, eta)
+                    && n < 256
+                {
+                    coeffs[n] = z;
+                    n += 1;
                 }
             }
         }
