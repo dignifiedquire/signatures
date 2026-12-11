@@ -120,12 +120,12 @@ fn rej_ntt_poly(rho: &[u8], r: u8, s: u8) -> NttPolynomial {
 /// Appends the coefficients `bytes` encode to `coeffs[n..]`, and returns the new count
 /// (Algorithm 31, steps 4 to 16).
 ///
-/// While two slots are free, each candidate is stored and the count advances only if it is
-/// accepted, so the loop has no branch on the candidates. A rejected candidate left in the next
-/// free slot is overwritten before the count passes it.
+/// May write a rejected candidate to the slot at the returned count.
 fn rej_bounded_coeffs(coeffs: &mut [Elem; 256], mut n: usize, bytes: &[u8], eta: Eta) -> usize {
     let mut bytes = bytes.iter();
 
+    // While two slots are free, each candidate is stored and the count advances only if it is
+    // accepted, so the loop has no branch on a candidate.
     while n + 1 < coeffs.len() {
         let Some(&byte) = bytes.next() else {
             return n;
