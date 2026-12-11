@@ -306,6 +306,36 @@ mod test {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+    #[test]
+    #[allow(clippy::integer_division_remainder_used, reason = "test oracle")]
+    fn baseline_products_match_the_kernel() {
+        const QL: u64 = BaseField::Q as u64;
+        let mut state = 0x6a09_e667_f3bc_c908_u64;
+        let mut random = || {
+            NttPolynomial::new(Array::from_fn(|_| {
+                Elem::new((xorshift(&mut state) % QL) as Int)
+            }))
+        };
+        let largest = NttPolynomial::new(Array::from_fn(|_| Elem::new(BaseField::Q - 1)));
+        let extremes: [NttPolynomial; WIDE_TERMS] = core::array::from_fn(|_| largest.clone());
+        for terms in 1..=WIDE_TERMS {
+            let extremes = &extremes[..terms];
+            assert_eq!(
+                multiply_accumulate_wide(extremes, extremes),
+                montgomery::pointwise_multiply_accumulate(extremes, extremes)
+            );
+            for _ in 0..16 {
+                let a: [NttPolynomial; WIDE_TERMS] = core::array::from_fn(|_| random());
+                let b: [NttPolynomial; WIDE_TERMS] = core::array::from_fn(|_| random());
+                assert_eq!(
+                    multiply_accumulate_wide(&a[..terms], &b[..terms]),
+                    montgomery::pointwise_multiply_accumulate(&a[..terms], &b[..terms])
+                );
+            }
+        }
+    }
+
     #[test]
     fn ntt_matches_the_kernel() {
         const QL: u64 = BaseField::Q as u64;
