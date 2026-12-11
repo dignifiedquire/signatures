@@ -174,6 +174,55 @@ fn power2round_array(x: &[Elem; 256]) -> ([u32; 256], [u32; 256]) {
     (r1, r0)
 }
 
+/// Returns `a + b` per coefficient.
+#[inline(never)]
+fn add_polynomial(a: &Polynomial, b: &Polynomial) -> Polynomial {
+    // `a + b - q` is in `[-q, q)`.
+    let mut out = [0u32; 256];
+    for ((out, a), b) in out.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
+        *out = (a.0 + b.0).wrapping_sub(BaseField::Q);
+    }
+    let mut negative = out.map(|x| (x.cast_signed() >> 31).cast_unsigned());
+    core::hint::black_box(&mut negative);
+    for (x, n) in out.iter_mut().zip(negative) {
+        *x = x.wrapping_add(n & BaseField::Q);
+    }
+    Polynomial::new(out.map(Elem::new).into())
+}
+
+/// Returns `a - b` per coefficient.
+#[inline(never)]
+fn sub_polynomial(a: &Polynomial, b: &Polynomial) -> Polynomial {
+    let mut out = [0u32; 256];
+    for ((out, a), b) in out.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
+        *out = a.0.wrapping_sub(b.0);
+    }
+    let mut negative = out.map(|x| (x.cast_signed() >> 31).cast_unsigned());
+    core::hint::black_box(&mut negative);
+    for (x, n) in out.iter_mut().zip(negative) {
+        *x = x.wrapping_add(n & BaseField::Q);
+    }
+    Polynomial::new(out.map(Elem::new).into())
+}
+
+/// Returns `a + b` per coefficient.
+pub(crate) fn add<K: ArraySize>(a: &Vector<K>, b: &Vector<K>) -> Vector<K> {
+    let mut out = Vector::<K>::default();
+    for ((out, a), b) in out.0.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
+        *out = add_polynomial(a, b);
+    }
+    out
+}
+
+/// Returns `a - b` per coefficient.
+pub(crate) fn sub<K: ArraySize>(a: &Vector<K>, b: &Vector<K>) -> Vector<K> {
+    let mut out = Vector::<K>::default();
+    for ((out, a), b) in out.0.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
+        *out = sub_polynomial(a, b);
+    }
+    out
+}
+
 pub(crate) trait Decompose {
     fn decompose<TwoGamma2: Unsigned>(self) -> (Elem, Elem);
 }
@@ -572,6 +621,26 @@ pub(crate) mod test {
                     (elem((x - expected) >> 13), elem(expected)),
                     "x = {x}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn sums_match_the_field_operators_for_every_field_element() {
+        let partners: [fn(i64) -> i64; 5] = [|_| 0, |_| Q - 1, |x| x, |x| Q - 1 - x, |x| Q - x];
+        let mut next = 0;
+        while next < Q {
+            let a = Polynomial::new(Array::from_fn(|_| {
+                let x = next.min(Q - 1);
+                next += 1;
+                elem(x)
+            }));
+            for partner in partners {
+                let b = Polynomial::new(a.0.iter().map(|x| elem(partner(x.0.into()))).collect());
+                let a = Vector::<U1>::new(Array::from([a.clone()]));
+                let b = Vector::<U1>::new(Array::from([b]));
+                assert_eq!(add(&a, &b), &a + &b);
+                assert_eq!(sub(&a, &b), &a - &b);
             }
         }
     }
