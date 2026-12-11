@@ -219,8 +219,8 @@ where
     Gamma1: MaskSamplingSize,
 {
     let mut vector = Vector::<K>::default();
-    let entries = vector.0.iter_mut().zip(mu..);
-    let entries = entries.map(|(entry, nonce)| (entry.0.as_mut(), nonce.to_le_bytes()));
+    let entries = vector.0.iter_mut().zip(0u16..);
+    let entries = entries.map(|(entry, r)| (entry.0.as_mut(), (mu + r).to_le_bytes()));
     parallel::sample::<parallel::Mask<Gamma1>>(rho, entries);
     vector
 }
