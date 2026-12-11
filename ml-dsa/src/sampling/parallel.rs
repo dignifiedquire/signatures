@@ -184,9 +184,6 @@ impl Sampler for RejNtt {
 /// Algorithm 31 `RejBoundedPoly` with eta 2, with the nonce in little-endian order.
 pub(super) struct RejBoundedTwo;
 
-/// Algorithm 31 `RejBoundedPoly` with eta 4, with the nonce in little-endian order.
-pub(super) struct RejBoundedFour;
-
 impl Sampler for RejBoundedTwo {
     const RATE: usize = SHAKE256_RATE;
 
@@ -202,6 +199,9 @@ impl Sampler for RejBoundedTwo {
         });
     }
 }
+
+/// Algorithm 31 `RejBoundedPoly` with eta 4, with the nonce in little-endian order.
+pub(super) struct RejBoundedFour;
 
 impl Sampler for RejBoundedFour {
     const RATE: usize = SHAKE256_RATE;
