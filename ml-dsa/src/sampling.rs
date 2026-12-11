@@ -8,6 +8,15 @@ use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
+// TODO: remove `target_feature = "sse2"` after the compiler is improved, see:
+// https://github.com/rust-lang/rust/issues/160301
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[path = "sampling/avx2.rs"]
+mod avx2;
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+cpufeatures::new!(avx2_cpuid, "avx2", "popcnt");
+
 #[cfg(all(
     target_arch = "aarch64",
     target_endian = "little",
@@ -91,6 +100,17 @@ fn rej_ntt_coeffs(coeffs: &mut [Elem; 256], n: usize, bytes: &[u8]) -> usize {
         target_feature = "neon"
     ))]
     let (n, bytes) = neon::rej_ntt_coeffs(coeffs, n, bytes);
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let (n, bytes) = if avx2_cpuid::get() {
+        #[allow(unsafe_code)]
+        // SAFETY: AVX2 and POPCNT support was detected above.
+        unsafe {
+            avx2::rej_ntt_coeffs(coeffs, n, bytes)
+        }
+    } else {
+        (n, bytes)
+    };
 
     let mut n = n;
     // Each candidate is stored and the count advances only if it is accepted, so the loop has no
