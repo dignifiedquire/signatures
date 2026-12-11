@@ -471,7 +471,14 @@ mod tests {
         }
 
         let values: [i32; 8] = core::array::from_fn(|i| 1_000_003 * (i as i32 - 4));
-        for table in [&NTT_LEN_4, &NTT_LEN_2, &NTT_LEN_1, &NTT_INVERSE_LEN_1] {
+        for table in [
+            &NTT_LEN_4,
+            &NTT_LEN_2,
+            &NTT_LEN_1,
+            &NTT_INVERSE_LEN_1,
+            &NTT_INVERSE_LEN_2,
+            &NTT_INVERSE_LEN_4,
+        ] {
             for pair in 0..16 {
                 // SAFETY: the CPU supports AVX2, and the reference is valid for eight values.
                 let product = unsafe {
