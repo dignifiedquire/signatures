@@ -137,6 +137,131 @@ impl<K: ArraySize> NttInverse for NttVector<K> {
     }
 }
 
+/// A sum of NTT-domain products that only the inverse transform consumes.
+///
+/// Where a vector kernel runs, it holds `2^-32` times the sum in `(-q, q)`, and the inverse
+/// transform removes the factor in its scaling. Elsewhere it holds the sum in `[0, q)`.
+pub(crate) struct LazyProduct {
+    values: [i32; 256],
+    is_scaled: bool,
+}
+
+impl LazyProduct {
+    /// Returns `sum_j a[j] * b[j]`.
+    pub(crate) fn new(a: &[NttPolynomial], b: &[NttPolynomial]) -> Self {
+        // A kernel takes at most eight terms, which covers every row of ML-DSA.
+        let mut chunks = a.chunks(8).zip(b.chunks(8));
+        let Some((a, b)) = chunks.next() else {
+            return Self::chunk(&[], &[]);
+        };
+        let mut sum = Self::chunk(a, b);
+        for (a, b) in chunks {
+            sum = sum.combine(&Self::chunk(a, b), |x, y| x + y);
+        }
+        sum
+    }
+
+    /// Returns `sum_j a[j] * b[j]`, for at most eight terms.
+    fn chunk(a: &[NttPolynomial], b: &[NttPolynomial]) -> Self {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        return Self {
+            values: neon::multiply_accumulate_lazy(a, b),
+            is_scaled: true,
+        };
+
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )))]
+        {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if avx2_cpuid::get() {
+                #[allow(unsafe_code)]
+                // SAFETY: AVX2 support was detected above.
+                let values = unsafe { avx2::multiply_accumulate_lazy(a, b) };
+                return Self {
+                    values,
+                    is_scaled: true,
+                };
+            }
+
+            let product = multiply_accumulate(a, b);
+            let mut values = [0i32; 256];
+            for (value, x) in values.iter_mut().zip(&product.0) {
+                *value = x.0.cast_signed();
+            }
+            Self {
+                values,
+                is_scaled: false,
+            }
+        }
+    }
+
+    /// Returns `self - other`.
+    pub(crate) fn sub(&self, other: &Self) -> Self {
+        self.combine(other, |x, y| x - y)
+    }
+
+    /// Applies `f`, an addition or a subtraction, per coefficient.
+    fn combine(&self, other: &Self, f: impl Fn(i32, i32) -> i32) -> Self {
+        let q = BaseField::Q.cast_signed();
+        let mut values = [0i32; 256];
+        // The result of `f` is in `(-2q, 2q)`, and the two steps bring it to `(-q, q)`, or to
+        // `[0, q)` from values in `[0, q)`. Every value on a machine has the same scaling.
+        for ((value, a), b) in values.iter_mut().zip(&self.values).zip(&other.values) {
+            let d = f(*a, *b);
+            let d = d + (q & (d >> 31));
+            *value = d - (q & !((d - q) >> 31));
+        }
+        Self {
+            values,
+            is_scaled: self.is_scaled,
+        }
+    }
+
+    /// Returns Algorithm 42 `NTT^-1` of the sum.
+    pub(crate) fn ntt_inverse(&self) -> Polynomial {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if self.is_scaled {
+            return Polynomial::new(neon::ntt_inverse_lazy(&self.values));
+        }
+
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if self.is_scaled {
+            #[allow(unsafe_code)]
+            // SAFETY: only `new` sets `is_scaled`, after detecting AVX2.
+            return Polynomial::new(unsafe { avx2::ntt_inverse_lazy(&self.values) });
+        }
+
+        let mut plain = NttPolynomial::default();
+        for (x, value) in plain.0.iter_mut().zip(&self.values) {
+            *x = crate::algebra::Elem::new(value.cast_unsigned());
+        }
+        plain.ntt_inverse()
+    }
+}
+
+/// Returns `NTT^-1(c * v)`.
+pub(crate) fn scalar_product_inverse<K: ArraySize>(
+    c: &NttPolynomial,
+    v: &NttVector<K>,
+) -> Vector<K> {
+    let mut out = Vector::<K>::default();
+    for (out, x) in out.0.iter_mut().zip(v.0.iter()) {
+        *out = LazyProduct::new(slice::from_ref(c), slice::from_ref(x)).ntt_inverse();
+    }
+    out
+}
+
 // ML-DSA uses all 256 linear factors of X^256 + 1 modulo q.
 impl FullySplitNtt for BaseField {}
 
@@ -365,6 +490,79 @@ mod test {
             assert_eq!(
                 NttPolynomial::new(input).ntt_inverse().0,
                 montgomery::ntt_inverse(&input, &ZETAS)
+            );
+        }
+    }
+
+    #[allow(clippy::integer_division_remainder_used, reason = "test oracle")]
+    fn random_polynomials(state: &mut u64) -> [NttPolynomial; 9] {
+        const QL: u64 = BaseField::Q as u64;
+        core::array::from_fn(|_| {
+            NttPolynomial::new(Array::from_fn(|_| Elem::new((xorshift(state) % QL) as Int)))
+        })
+    }
+
+    fn constant_polynomials(x: Int) -> [NttPolynomial; 9] {
+        core::array::from_fn(|_| NttPolynomial::new(Array::from_fn(|_| Elem::new(x))))
+    }
+
+    #[test]
+    fn lazy_products_invert_to_the_plain_products() {
+        let check = |a: &[NttPolynomial; 9], b: &[NttPolynomial; 9]| {
+            for terms in 1..=9 {
+                let (a, b) = (&a[..terms], &b[..terms]);
+                assert_eq!(
+                    LazyProduct::new(a, b).ntt_inverse(),
+                    multiply_accumulate(a, b).ntt_inverse(),
+                    "terms = {terms}"
+                );
+            }
+        };
+
+        let largest = constant_polynomials(BaseField::Q - 1);
+        check(&largest, &largest);
+        check(&largest, &constant_polynomials(0));
+        check(&largest, &constant_polynomials(1));
+        let mut state = 0x3c6e_f372_fe94_f82b_u64;
+        for _ in 0..16 {
+            check(
+                &random_polynomials(&mut state),
+                &random_polynomials(&mut state),
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_differences_invert_to_the_plain_differences() {
+        type Nine = [NttPolynomial; 9];
+        let check = |a: &Nine, b: &Nine, c: &Nine, d: &Nine| {
+            for (left, right) in [(7, 1), (1, 7), (5, 5), (9, 1), (1, 9)] {
+                let lazy = LazyProduct::new(&a[..left], &b[..left])
+                    .sub(&LazyProduct::new(&c[..right], &d[..right]));
+                let plain = &multiply_accumulate(&a[..left], &b[..left])
+                    - &multiply_accumulate(&c[..right], &d[..right]);
+                assert_eq!(
+                    lazy.ntt_inverse(),
+                    plain.ntt_inverse(),
+                    "terms = {left}, {right}"
+                );
+            }
+        };
+
+        let largest = constant_polynomials(BaseField::Q - 1);
+        let one = constant_polynomials(1);
+        let zero = constant_polynomials(0);
+        check(&largest, &largest, &zero, &zero);
+        check(&zero, &zero, &largest, &largest);
+        check(&largest, &one, &one, &largest);
+        check(&largest, &largest, &largest, &largest);
+        let mut state = 0xa54f_f53a_5f1d_36f1_u64;
+        for _ in 0..32 {
+            check(
+                &random_polynomials(&mut state),
+                &random_polynomials(&mut state),
+                &random_polynomials(&mut state),
+                &random_polynomials(&mut state),
             );
         }
     }

@@ -6,7 +6,7 @@
 use crate::{
     MlDsaParams,
     algebra::{AlgebraExt, NttPolynomial, NttVector, Vector},
-    ntt::NttInverse,
+    ntt::scalar_product_inverse,
 };
 
 /// Intermediate values used by the first rejection check and hint computation.
@@ -25,8 +25,8 @@ pub(crate) fn response<P: MlDsaParams>(
     s1_hat: &NttVector<P::L>,
     s2_hat: &NttVector<P::K>,
 ) -> Response<P> {
-    let cs1 = (c_hat * s1_hat).ntt_inverse();
-    let cs2 = (c_hat * s2_hat).ntt_inverse();
+    let cs1 = scalar_product_inverse(c_hat, s1_hat);
+    let cs2 = scalar_product_inverse(c_hat, s2_hat);
     let z = y + &cs1;
     let r0 = (w - &cs2).low_bits::<P::TwoGamma2>();
     Response { z, cs2, r0 }
@@ -40,7 +40,7 @@ pub(crate) fn hint_polynomials<P: MlDsaParams>(
     c_hat: &NttPolynomial,
     t0_hat: &NttVector<P::K>,
 ) -> (Vector<P::K>, Vector<P::K>) {
-    let ct0 = (c_hat * t0_hat).ntt_inverse();
+    let ct0 = scalar_product_inverse(c_hat, t0_hat);
     let w_cs2_ct0 = &(w - cs2) + &ct0;
     (ct0, w_cs2_ct0)
 }

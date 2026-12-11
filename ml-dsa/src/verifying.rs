@@ -4,7 +4,7 @@ use crate::{
     B32, B64, EncodedVerifyingKey, MlDsaParams, MuBuilder, Signature,
     algebra::{Elem, NttMatrix, NttVector, Vector},
     crypto::H,
-    ntt::{Ntt, NttInverse},
+    ntt::Ntt,
     param::ParameterSet,
     param::VerifyingKeySize,
     sampling::{expand_a, sample_in_ball},
@@ -117,10 +117,11 @@ impl<P: MlDsaParams> VerifyingKey<P> {
 
         let z_hat = sigma.z.ntt();
         let c_hat = c.ntt();
-        let Az_hat = &self.precomputed_values.A_hat * &z_hat;
-        let ct1_2d_hat = &c_hat * &self.precomputed_values.t1_2d_hat;
-
-        let wp_approx = (&Az_hat - &ct1_2d_hat).ntt_inverse();
+        let wp_approx = self.precomputed_values.A_hat.product_minus_scalar_inverse(
+            &z_hat,
+            &c_hat,
+            &self.precomputed_values.t1_2d_hat,
+        );
         let w1p = sigma.h.use_hint(&wp_approx);
 
         let w1p_tilde = P::encode_w1(&w1p);

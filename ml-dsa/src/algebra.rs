@@ -1,3 +1,4 @@
+use crate::ntt::LazyProduct;
 use core::ops::Mul;
 use ctutils::{CtEq, CtGt, CtLt, CtSelect};
 use hybrid_array::{
@@ -27,6 +28,32 @@ pub(crate) struct NttMatrix<K: ArraySize, L: ArraySize>(Array<MaybeBox<NttVector
 impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
     pub(crate) fn from_fn(mut f: impl FnMut(usize) -> NttVector<L>) -> Self {
         Self(Array::from_fn(|i| MaybeBox::new(f(i))))
+    }
+}
+
+impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
+    /// Returns `NTT^-1(self * v)`.
+    pub(crate) fn product_inverse(&self, v: &NttVector<L>) -> Vector<K> {
+        let mut out = Vector::<K>::default();
+        for (out, row) in out.0.iter_mut().zip(self.0.iter()) {
+            *out = LazyProduct::new(&row.0, &v.0).ntt_inverse();
+        }
+        out
+    }
+
+    /// Returns `NTT^-1(self * v - c * t)`.
+    pub(crate) fn product_minus_scalar_inverse(
+        &self,
+        v: &NttVector<L>,
+        c: &NttPolynomial,
+        t: &NttVector<K>,
+    ) -> Vector<K> {
+        let mut out = Vector::<K>::default();
+        for ((out, row), t) in out.0.iter_mut().zip(self.0.iter()).zip(t.0.iter()) {
+            let ct = LazyProduct::new(core::slice::from_ref(c), core::slice::from_ref(t));
+            *out = LazyProduct::new(&row.0, &v.0).sub(&ct).ntt_inverse();
+        }
+        out
     }
 }
 

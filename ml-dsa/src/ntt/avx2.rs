@@ -8,12 +8,13 @@
     reason = "conversions between the signed and unsigned forms"
 )]
 
-use crate::algebra::{BaseField, Elem};
+use crate::algebra::{BaseField, Elem, NttPolynomial};
 use core::arch::x86_64::{
-    __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blend_epi32, _mm256_loadu_si256,
-    _mm256_mul_epi32, _mm256_permute2x128_si256, _mm256_set1_epi32, _mm256_slli_epi32,
-    _mm256_srai_epi32, _mm256_srli_epi64, _mm256_sub_epi32, _mm256_sub_epi64,
-    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    __m256i, _mm256_add_epi32, _mm256_add_epi64, _mm256_and_si256, _mm256_blend_epi32,
+    _mm256_loadu_si256, _mm256_mul_epi32, _mm256_mul_epu32, _mm256_permute2x128_si256,
+    _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srai_epi32,
+    _mm256_srli_epi64, _mm256_sub_epi32, _mm256_sub_epi64, _mm256_unpackhi_epi32,
+    _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
 };
 use hybrid_array::{Array, typenum::U256};
 use module_lattice::Field;
@@ -371,8 +372,26 @@ pub(super) fn ntt(input: &Array<Elem, U256>) -> Array<Elem, U256> {
 /// Algorithm 42: `NTT^-1`.
 #[target_feature(enable = "avx2")]
 pub(super) fn ntt_inverse(input: &Array<Elem, U256>) -> Array<Elem, U256> {
-    let mut v = load(input);
+    ntt_inverse_vectors(load(input), INVERSE_256)
+}
 
+/// `256^-1 * 2^32 mod q` in Montgomery form, the scaling that also removes the factor of a lazy
+/// product.
+#[allow(clippy::integer_division_remainder_used, reason = "constant")]
+const INVERSE_256_LAZY: i32 = to_montgomery((8_347_681 * 4_193_792) % Q as u64);
+
+/// Algorithm 42 on a lazy product: values in `(-q, q)` carrying a factor `2^-32`.
+#[allow(unsafe_code, reason = "reinterprets plain data")]
+#[target_feature(enable = "avx2")]
+pub(super) fn ntt_inverse_lazy(input: &[i32; 256]) -> Array<Elem, U256> {
+    // SAFETY: both types are 1024 bytes without padding, and every bit pattern is valid.
+    let v = unsafe { core::mem::transmute::<[i32; 256], Vectors>(*input) };
+    ntt_inverse_vectors(v, INVERSE_256_LAZY)
+}
+
+// Inputs in `(-q, q)` grow to at most `256 (q - 1) < 2^31` over eight layers.
+#[target_feature(enable = "avx2")]
+fn ntt_inverse_vectors(mut v: Vectors, scale: i32) -> Array<Elem, U256> {
     // Eight layers take canonical values to at most `256 (q - 1) < 2^31`.
     for (j, block) in v.chunks_exact_mut(8).enumerate() {
         let mut x = [_mm256_set1_epi32(0); 8];
@@ -398,7 +417,7 @@ pub(super) fn ntt_inverse(input: &Array<Elem, U256>) -> Array<Elem, U256> {
         block.copy_from_slice(&x);
     }
 
-    let scale = Factor::splat(INVERSE_256);
+    let scale = Factor::splat(scale);
     for offset in 0..4 {
         let mut x: [_; 8] = core::array::from_fn(|m| v[offset + 4 * m]);
         ntt_inverse_layer::<1>(&mut x, 4, 0);
@@ -410,6 +429,48 @@ pub(super) fn ntt_inverse(input: &Array<Elem, U256>) -> Array<Elem, U256> {
     }
 
     store(v)
+}
+
+/// Returns the eight coefficients from `8 i` on.
+#[allow(unsafe_code, reason = "loads from a reference")]
+#[allow(clippy::cast_possible_wrap, reason = "the values are below q")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn octet(p: &Array<Elem, U256>, i: usize) -> __m256i {
+    let values: [i32; 8] = core::array::from_fn(|k| p[8 * i + k].0 as i32);
+    // SAFETY: the reference is valid for eight values.
+    unsafe { _mm256_loadu_si256(values.as_ptr().cast()) }
+}
+
+/// `x * 2^-32 mod q` in the high half of each 64-bit lane, for `|x| < q * 2^31`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn montgomery_reduce(x: __m256i) -> __m256i {
+    let t = _mm256_mul_epu32(x, _mm256_set1_epi32(QINV));
+    _mm256_sub_epi64(x, _mm256_mul_epi32(t, _mm256_set1_epi32(Q)))
+}
+
+/// Returns `2^-32 sum_j a[j] * b[j]` in `(-q, q)`, for at most eight NTT-domain polynomials.
+///
+/// Eight canonical products sum to less than 2^49, below the bound of the reduction. The even
+/// and the odd lanes accumulate in 64 bits and take one Montgomery reduction per coefficient.
+#[allow(unsafe_code, reason = "reinterprets plain data")]
+#[target_feature(enable = "avx2")]
+pub(super) fn multiply_accumulate_lazy(a: &[NttPolynomial], b: &[NttPolynomial]) -> [i32; 256] {
+    let mut v: Vectors = [_mm256_setzero_si256(); 32];
+    for (i, out) in v.iter_mut().enumerate() {
+        let (mut even, mut odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        for (x, y) in a.iter().zip(b) {
+            let (x, y) = (octet(&x.0, i), octet(&y.0, i));
+            even = _mm256_add_epi64(even, _mm256_mul_epu32(x, y));
+            let (x, y) = (_mm256_srli_epi64::<32>(x), _mm256_srli_epi64::<32>(y));
+            odd = _mm256_add_epi64(odd, _mm256_mul_epu32(x, y));
+        }
+        let even = _mm256_srli_epi64::<32>(montgomery_reduce(even));
+        *out = _mm256_blend_epi32::<0b1010_1010>(even, montgomery_reduce(odd));
+    }
+    // SAFETY: both types are 1024 bytes without padding, and every bit pattern is valid.
+    unsafe { core::mem::transmute::<Vectors, [i32; 256]>(v) }
 }
 
 #[cfg(test)]
