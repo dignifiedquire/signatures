@@ -133,6 +133,18 @@ const WIDE_TERMS: usize = 8;
 pub(crate) fn multiply_accumulate(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial {
     #[cfg(target_pointer_width = "64")]
     if a.len() == b.len() && a.len() <= WIDE_TERMS {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        return NttPolynomial::new(neon::multiply_accumulate(a, b));
+
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )))]
         return multiply_accumulate_wide(a, b);
     }
 
@@ -141,7 +153,17 @@ pub(crate) fn multiply_accumulate(a: &[NttPolynomial], b: &[NttPolynomial]) -> N
 
 // 32-bit targets keep the kernel, because a long multiply takes operand-dependent time on
 // Cortex-M3.
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(
+    target_pointer_width = "64",
+    any(
+        test,
+        not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))
+    )
+))]
 fn multiply_accumulate_wide(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPolynomial {
     let mut sums = [0u64; 256];
     for (x, y) in a.iter().zip(b) {
@@ -153,7 +175,17 @@ fn multiply_accumulate_wide(a: &[NttPolynomial], b: &[NttPolynomial]) -> NttPoly
 }
 
 /// Returns `x mod q` for each `x < 2^49`.
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(
+    target_pointer_width = "64",
+    any(
+        test,
+        not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))
+    )
+))]
 fn reduce_wide(x: &[u64; 256]) -> [u32; 256] {
     use module_lattice::Truncate;
 

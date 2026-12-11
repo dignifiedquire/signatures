@@ -8,14 +8,16 @@
     reason = "conversions between the signed and unsigned forms"
 )]
 
-use crate::algebra::{BaseField, Elem};
+use crate::algebra::{BaseField, Elem, NttPolynomial};
 use core::arch::aarch64::{
-    int32x4_t, vaddq_s32, vandq_s32, vdupq_n_s32, vld1q_s32, vmlsq_s32, vmulq_s32, vqrdmulhq_s32,
-    vreinterpretq_s32_s64, vreinterpretq_s64_s32, vrshrq_n_s32, vshrq_n_s32, vsubq_s32, vtrn1q_s32,
-    vtrn1q_s64, vtrn2q_s32, vtrn2q_s64, vuzp1q_s32, vuzp2q_s32, vzip1q_s32, vzip2q_s32,
+    int32x4_t, int64x2_t, vaddq_s32, vandq_s32, vdup_n_s32, vdupq_n_s32, vdupq_n_s64, vget_low_s32,
+    vld1q_s32, vmlal_high_s32, vmlal_s32, vmlsl_high_s32, vmlsl_s32, vmlsq_s32, vmulq_s32,
+    vqrdmulhq_s32, vreinterpretq_s32_s64, vreinterpretq_s64_s32, vrshrq_n_s32, vshrq_n_s32,
+    vsubq_s32, vtrn1q_s32, vtrn1q_s64, vtrn2q_s32, vtrn2q_s64, vuzp1q_s32, vuzp2q_s32, vzip1q_s32,
+    vzip2q_s32,
 };
 use hybrid_array::{Array, typenum::U256};
-use module_lattice::Field;
+use module_lattice::{Field, montgomery::MontgomeryField};
 
 const Q: i32 = BaseField::Q.cast_signed();
 
@@ -361,6 +363,61 @@ fn ntt_inverse_neon(input: &Array<Elem, U256>) -> Array<Elem, U256> {
         }
     }
 
+    store(v)
+}
+
+/// `2^32 mod q`, the factor a Montgomery reduction divides by.
+const MONTGOMERY_R: Factor = Factor::new(4_193_792);
+
+/// Returns the four coefficients from `4 i` on.
+#[allow(clippy::cast_possible_wrap, reason = "the values are below q")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn quad(p: &Array<Elem, U256>, i: usize) -> int32x4_t {
+    let values: [i32; 4] = core::array::from_fn(|k| p[4 * i + k].0 as i32);
+    lanes(&values)
+}
+
+/// `x * 2^-32 mod q` in `(-q, q)` for the 64-bit lanes of `low` and `high`, each below
+/// `q * 2^31` in magnitude.
+#[inline]
+#[target_feature(enable = "neon")]
+fn montgomery_reduce(low: int64x2_t, high: int64x2_t) -> int32x4_t {
+    let halves = (vreinterpretq_s32_s64(low), vreinterpretq_s32_s64(high));
+    let t = vmulq_s32(
+        vuzp1q_s32(halves.0, halves.1),
+        vdupq_n_s32(BaseField::MONTGOMERY.qinv()),
+    );
+    let low = vmlsl_s32(low, vget_low_s32(t), vdup_n_s32(Q));
+    let high = vmlsl_high_s32(high, t, vdupq_n_s32(Q));
+    vuzp2q_s32(vreinterpretq_s32_s64(low), vreinterpretq_s32_s64(high))
+}
+
+/// Returns `sum_j a[j] * b[j]` for at most eight NTT-domain polynomials.
+#[allow(unsafe_code, reason = "NEON is part of the target")]
+pub(super) fn multiply_accumulate(a: &[NttPolynomial], b: &[NttPolynomial]) -> Array<Elem, U256> {
+    // SAFETY: this module is compiled only with NEON in the target features.
+    unsafe { multiply_accumulate_neon(a, b) }
+}
+
+// Eight canonical products sum to less than 2^49, below the bound of the reduction. The sum
+// stays in registers and takes one Montgomery reduction per coefficient.
+#[target_feature(enable = "neon")]
+fn multiply_accumulate_neon(a: &[NttPolynomial], b: &[NttPolynomial]) -> Array<Elem, U256> {
+    let mut v: Vectors = [vdupq_n_s32(0); 64];
+    for (i, out) in v.iter_mut().enumerate() {
+        let (mut low, mut high) = (vdupq_n_s64(0), vdupq_n_s64(0));
+        for (x, y) in a.iter().zip(b) {
+            let (x, y) = (quad(&x.0, i), quad(&y.0, i));
+            low = vmlal_s32(low, vget_low_s32(x), vget_low_s32(y));
+            high = vmlal_high_s32(high, x, y);
+        }
+        *out = multiply(
+            montgomery_reduce(low, high),
+            vdupq_n_s32(MONTGOMERY_R.plain),
+            vdupq_n_s32(MONTGOMERY_R.twisted),
+        );
+    }
     store(v)
 }
 
