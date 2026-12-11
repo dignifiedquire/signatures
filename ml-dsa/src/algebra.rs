@@ -174,7 +174,7 @@ fn power2round_array(x: &[Elem; 256]) -> ([u32; 256], [u32; 256]) {
     (r1, r0)
 }
 
-/// Maps `(-q, q)` in two's complement to `[0, q)`.
+/// Maps `[-q, q)` in two's complement to `[0, q)`.
 fn add_q_if_negative(mut x: [u32; 256]) -> [Elem; 256] {
     let mut negative = x.map(|x| (x.cast_signed() >> 31).cast_unsigned());
     core::hint::black_box(&mut negative);
