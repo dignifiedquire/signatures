@@ -66,9 +66,13 @@ impl Ntt for Polynomial {
     fn ntt(&self) -> Self::Output {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if avx2_cpuid::get() {
+            let mut out = NttPolynomial::default();
             #[allow(unsafe_code)]
             // SAFETY: AVX2 support was detected above.
-            return NttPolynomial::new(unsafe { avx2::ntt(&self.0) });
+            unsafe {
+                avx2::ntt(&self.0, &mut out.0);
+            }
+            return out;
         }
 
         #[cfg(all(
@@ -112,9 +116,13 @@ impl NttInverse for NttPolynomial {
     fn ntt_inverse(&self) -> Self::Output {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if avx2_cpuid::get() {
+            let mut out = Polynomial::default();
             #[allow(unsafe_code)]
             // SAFETY: AVX2 support was detected above.
-            return Polynomial::new(unsafe { avx2::ntt_inverse(&self.0) });
+            unsafe {
+                avx2::ntt_inverse(&self.0, &mut out.0);
+            }
+            return out;
         }
 
         #[cfg(all(
@@ -245,9 +253,13 @@ impl LazyProduct {
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if self.is_scaled {
+            let mut out = Polynomial::default();
             #[allow(unsafe_code)]
             // SAFETY: only `assign_chunk` sets `is_scaled`, after detecting AVX2.
-            return Polynomial::new(unsafe { avx2::ntt_inverse_lazy(&self.values) });
+            unsafe {
+                avx2::ntt_inverse_lazy(&self.values, &mut out.0);
+            }
+            return out;
         }
 
         let mut plain = NttPolynomial::default();
