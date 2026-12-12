@@ -13,8 +13,8 @@ use core::arch::x86_64::{
     __m256i, _mm256_add_epi32, _mm256_add_epi64, _mm256_and_si256, _mm256_blend_epi32,
     _mm256_loadu_si256, _mm256_mul_epi32, _mm256_mul_epu32, _mm256_permute2x128_si256,
     _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srai_epi32,
-    _mm256_srli_epi64, _mm256_sub_epi32, _mm256_sub_epi64, _mm256_unpackhi_epi32,
-    _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    _mm256_srli_epi64, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_epi64,
+    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
 };
 use hybrid_array::{Array, typenum::U256};
 use module_lattice::Field;
@@ -450,15 +450,19 @@ fn montgomery_reduce(x: __m256i) -> __m256i {
     _mm256_sub_epi64(x, _mm256_mul_epi32(t, _mm256_set1_epi32(Q)))
 }
 
-/// Returns `2^-32 sum_j a[j] * b[j]` in `(-q, q)`, for at most eight NTT-domain polynomials.
+/// Writes `2^-32 sum_j a[j] * b[j]` in `(-q, q)` to `out`, for at most eight NTT-domain
+/// polynomials.
 ///
 /// Eight canonical products sum to less than 2^49, below the bound of the reduction. The even
 /// and the odd lanes accumulate in 64 bits and take one Montgomery reduction per coefficient.
-#[allow(unsafe_code, reason = "reinterprets plain data")]
+#[allow(unsafe_code, reason = "stores to a reference")]
 #[target_feature(enable = "avx2")]
-pub(super) fn multiply_accumulate_lazy(a: &[NttPolynomial], b: &[NttPolynomial]) -> [i32; 256] {
-    let mut v: Vectors = [_mm256_setzero_si256(); 32];
-    for (i, out) in v.iter_mut().enumerate() {
+pub(super) fn multiply_accumulate_lazy(
+    a: &[NttPolynomial],
+    b: &[NttPolynomial],
+    out: &mut [i32; 256],
+) {
+    for (i, out) in out.chunks_exact_mut(8).enumerate() {
         let (mut even, mut odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
         for (x, y) in a.iter().zip(b) {
             let (x, y) = (octet(&x.0, i), octet(&y.0, i));
@@ -467,10 +471,10 @@ pub(super) fn multiply_accumulate_lazy(a: &[NttPolynomial], b: &[NttPolynomial])
             odd = _mm256_add_epi64(odd, _mm256_mul_epu32(x, y));
         }
         let even = _mm256_srli_epi64::<32>(montgomery_reduce(even));
-        *out = _mm256_blend_epi32::<0b1010_1010>(even, montgomery_reduce(odd));
+        let sum = _mm256_blend_epi32::<0b1010_1010>(even, montgomery_reduce(odd));
+        // SAFETY: the reference is valid for eight values.
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), sum) };
     }
-    // SAFETY: both types are 1024 bytes without padding, and every bit pattern is valid.
-    unsafe { core::mem::transmute::<Vectors, [i32; 256]>(v) }
 }
 
 #[cfg(test)]

@@ -35,8 +35,10 @@ impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
     /// Returns `NTT^-1(self * v)`.
     pub(crate) fn product_inverse(&self, v: &NttVector<L>) -> Vector<K> {
         let mut out = Vector::<K>::default();
+        let mut product = LazyProduct::ZERO;
         for (out, row) in out.0.iter_mut().zip(self.0.iter()) {
-            *out = LazyProduct::new(&row.0, &v.0).ntt_inverse();
+            product.assign(&row.0, &v.0);
+            *out = product.ntt_inverse();
         }
         out
     }
@@ -49,9 +51,12 @@ impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
         t: &NttVector<K>,
     ) -> Vector<K> {
         let mut out = Vector::<K>::default();
+        let (mut difference, mut ct) = (LazyProduct::ZERO, LazyProduct::ZERO);
         for ((out, row), t) in out.0.iter_mut().zip(self.0.iter()).zip(t.0.iter()) {
-            let ct = LazyProduct::new(core::slice::from_ref(c), core::slice::from_ref(t));
-            *out = LazyProduct::new(&row.0, &v.0).sub(&ct).ntt_inverse();
+            difference.assign(&row.0, &v.0);
+            ct.assign(core::slice::from_ref(c), core::slice::from_ref(t));
+            difference.subtract(&ct);
+            *out = difference.ntt_inverse();
         }
         out
     }

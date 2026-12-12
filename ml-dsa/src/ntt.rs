@@ -147,31 +147,36 @@ pub(crate) struct LazyProduct {
 }
 
 impl LazyProduct {
-    /// Returns `sum_j a[j] * b[j]`.
-    pub(crate) fn new(a: &[NttPolynomial], b: &[NttPolynomial]) -> Self {
+    /// The empty sum.
+    pub(crate) const ZERO: Self = Self {
+        values: [0; 256],
+        is_scaled: false,
+    };
+
+    /// Sets `self` to `sum_j a[j] * b[j]`.
+    pub(crate) fn assign(&mut self, a: &[NttPolynomial], b: &[NttPolynomial]) {
         // A kernel takes at most eight terms, which covers every row of ML-DSA.
         let mut chunks = a.chunks(8).zip(b.chunks(8));
-        let Some((a, b)) = chunks.next() else {
-            return Self::chunk(&[], &[]);
-        };
-        let mut sum = Self::chunk(a, b);
+        let (first_a, first_b) = chunks.next().unwrap_or_default();
+        self.assign_chunk(first_a, first_b);
         for (a, b) in chunks {
-            sum = sum.combine(&Self::chunk(a, b), |x, y| x + y);
+            let mut term = Self::ZERO;
+            term.assign_chunk(a, b);
+            self.combine(&term, |x, y| x + y);
         }
-        sum
     }
 
-    /// Returns `sum_j a[j] * b[j]`, for at most eight terms.
-    fn chunk(a: &[NttPolynomial], b: &[NttPolynomial]) -> Self {
+    /// Sets `self` to `sum_j a[j] * b[j]`, for at most eight terms.
+    fn assign_chunk(&mut self, a: &[NttPolynomial], b: &[NttPolynomial]) {
         #[cfg(all(
             target_arch = "aarch64",
             target_endian = "little",
             target_feature = "neon"
         ))]
-        return Self {
-            values: neon::multiply_accumulate_lazy(a, b),
-            is_scaled: true,
-        };
+        {
+            neon::multiply_accumulate_lazy(a, b, &mut self.values);
+            self.is_scaled = true;
+        }
 
         #[cfg(not(all(
             target_arch = "aarch64",
@@ -183,45 +188,38 @@ impl LazyProduct {
             if avx2_cpuid::get() {
                 #[allow(unsafe_code)]
                 // SAFETY: AVX2 support was detected above.
-                let values = unsafe { avx2::multiply_accumulate_lazy(a, b) };
-                return Self {
-                    values,
-                    is_scaled: true,
-                };
+                unsafe {
+                    avx2::multiply_accumulate_lazy(a, b, &mut self.values);
+                }
+                self.is_scaled = true;
+                return;
             }
 
             let product = multiply_accumulate(a, b);
-            let mut values = [0i32; 256];
-            for (value, x) in values.iter_mut().zip(&product.0) {
+            for (value, x) in self.values.iter_mut().zip(&product.0) {
                 *value = x.0.cast_signed();
             }
-            Self {
-                values,
-                is_scaled: false,
-            }
+            self.is_scaled = false;
         }
     }
 
-    /// Returns `self - other`.
-    pub(crate) fn sub(&self, other: &Self) -> Self {
-        self.combine(other, |x, y| x - y)
+    /// Subtracts `other` from `self`.
+    pub(crate) fn subtract(&mut self, other: &Self) {
+        self.combine(other, |x, y| x - y);
     }
 
-    /// Applies `f`, an addition or a subtraction, per coefficient.
-    fn combine(&self, other: &Self, f: impl Fn(i32, i32) -> i32) -> Self {
+    /// Applies `f`, an addition or a subtraction, per coefficient of `self` and `other`.
+    fn combine(&mut self, other: &Self, f: impl Fn(i32, i32) -> i32) {
         let q = BaseField::Q.cast_signed();
-        let mut values = [0i32; 256];
         // The result of `f` is in `(-2q, 2q)`, and the two steps bring it to `(-q, q)`, or to
         // `[0, q)` from values in `[0, q)`. Every value on a machine has the same scaling.
-        for ((value, a), b) in values.iter_mut().zip(&self.values).zip(&other.values) {
+        for (a, b) in self.values.iter_mut().zip(&other.values) {
             let d = f(*a, *b);
             let d = d + (q & (d >> 31));
-            *value = d - (q & !((d - q) >> 31));
+            *a = d - (q & !((d - q) >> 31));
         }
-        Self {
-            values,
-            is_scaled: self.is_scaled,
-        }
+        // The empty sum is zero in either scaling.
+        self.is_scaled |= other.is_scaled;
     }
 
     /// Returns Algorithm 42 `NTT^-1` of the sum.
@@ -238,7 +236,7 @@ impl LazyProduct {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if self.is_scaled {
             #[allow(unsafe_code)]
-            // SAFETY: only `new` sets `is_scaled`, after detecting AVX2.
+            // SAFETY: only `assign_chunk` sets `is_scaled`, after detecting AVX2.
             return Polynomial::new(unsafe { avx2::ntt_inverse_lazy(&self.values) });
         }
 
@@ -256,8 +254,10 @@ pub(crate) fn scalar_product_inverse<K: ArraySize>(
     v: &NttVector<K>,
 ) -> Vector<K> {
     let mut out = Vector::<K>::default();
+    let mut product = LazyProduct::ZERO;
     for (out, x) in out.0.iter_mut().zip(v.0.iter()) {
-        *out = LazyProduct::new(slice::from_ref(c), slice::from_ref(x)).ntt_inverse();
+        product.assign(slice::from_ref(c), slice::from_ref(x));
+        *out = product.ntt_inverse();
     }
     out
 }
@@ -506,13 +506,19 @@ mod test {
         core::array::from_fn(|_| NttPolynomial::new(Array::from_fn(|_| Elem::new(x))))
     }
 
+    fn lazy_product(a: &[NttPolynomial], b: &[NttPolynomial]) -> LazyProduct {
+        let mut product = LazyProduct::ZERO;
+        product.assign(a, b);
+        product
+    }
+
     #[test]
     fn lazy_products_invert_to_the_plain_products() {
         let check = |a: &[NttPolynomial; 9], b: &[NttPolynomial; 9]| {
             for terms in 1..=9 {
                 let (a, b) = (&a[..terms], &b[..terms]);
                 assert_eq!(
-                    LazyProduct::new(a, b).ntt_inverse(),
+                    lazy_product(a, b).ntt_inverse(),
                     multiply_accumulate(a, b).ntt_inverse(),
                     "terms = {terms}"
                 );
@@ -537,8 +543,8 @@ mod test {
         type Nine = [NttPolynomial; 9];
         let check = |a: &Nine, b: &Nine, c: &Nine, d: &Nine| {
             for (left, right) in [(7, 1), (1, 7), (5, 5), (9, 1), (1, 9)] {
-                let lazy = LazyProduct::new(&a[..left], &b[..left])
-                    .sub(&LazyProduct::new(&c[..right], &d[..right]));
+                let mut lazy = lazy_product(&a[..left], &b[..left]);
+                lazy.subtract(&lazy_product(&c[..right], &d[..right]));
                 let plain = &multiply_accumulate(&a[..left], &b[..left])
                     - &multiply_accumulate(&c[..right], &d[..right]);
                 assert_eq!(
@@ -565,6 +571,19 @@ mod test {
                 &random_polynomials(&mut state),
             );
         }
+    }
+
+    #[test]
+    fn the_empty_sum_takes_the_scaling_of_a_term() {
+        let mut state = 0x1f83_d9ab_fb41_bd6b_u64;
+        let (a, b) = (
+            random_polynomials(&mut state),
+            random_polynomials(&mut state),
+        );
+        let mut lazy = LazyProduct::ZERO;
+        lazy.subtract(&lazy_product(&a[..3], &b[..3]));
+        let plain = &NttPolynomial::default() - &multiply_accumulate(&a[..3], &b[..3]);
+        assert_eq!(lazy.ntt_inverse(), plain.ntt_inverse());
     }
 
     #[test]
