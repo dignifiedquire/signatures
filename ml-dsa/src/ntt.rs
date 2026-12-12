@@ -76,7 +76,11 @@ impl Ntt for Polynomial {
             target_endian = "little",
             target_feature = "neon"
         ))]
-        return NttPolynomial::new(neon::ntt(&self.0));
+        {
+            let mut out = NttPolynomial::default();
+            neon::ntt(&self.0, &mut out.0);
+            out
+        }
 
         #[cfg(not(all(
             target_arch = "aarch64",
@@ -118,7 +122,11 @@ impl NttInverse for NttPolynomial {
             target_endian = "little",
             target_feature = "neon"
         ))]
-        return Polynomial::new(neon::ntt_inverse(&self.0));
+        {
+            let mut out = Polynomial::default();
+            neon::ntt_inverse(&self.0, &mut out.0);
+            out
+        }
 
         #[cfg(not(all(
             target_arch = "aarch64",
@@ -230,7 +238,9 @@ impl LazyProduct {
             target_feature = "neon"
         ))]
         if self.is_scaled {
-            return Polynomial::new(neon::ntt_inverse_lazy(&self.values));
+            let mut out = Polynomial::default();
+            neon::ntt_inverse_lazy(&self.values, &mut out.0);
+            return out;
         }
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -510,6 +520,58 @@ mod test {
         let mut product = LazyProduct::ZERO;
         product.assign(a, b);
         product
+    }
+
+    fn setup_extremes(low: i32, high: i32) -> impl Iterator<Item = [i32; 256]> {
+        let uniform = [[low; 256], [high; 256]];
+        let striped = (0..8).flat_map(move |bit| {
+            let stripes = move |i: usize| if (i >> bit) & 1 == 0 { low } else { high };
+            let inverted = move |i: usize| if (i >> bit) & 1 == 0 { high } else { low };
+            [
+                core::array::from_fn(stripes),
+                core::array::from_fn(inverted),
+            ]
+        });
+        uniform.into_iter().chain(striped)
+    }
+
+    #[test]
+    fn transforms_match_the_kernel_at_the_bounds() {
+        for values in setup_extremes(0, BaseField::Q.cast_signed() - 1) {
+            let input = Array::from_fn(|i| Elem::new(values[i].cast_unsigned()));
+            assert_eq!(
+                Polynomial::new(input).ntt().0,
+                montgomery::ntt(&input, &ZETAS)
+            );
+            assert_eq!(
+                NttPolynomial::new(input).ntt_inverse().0,
+                montgomery::ntt_inverse(&input, &ZETAS)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::integer_division_remainder_used, reason = "test oracle")]
+    fn lazy_inverse_matches_the_kernel_at_the_bounds() {
+        const QL: i64 = BaseField::Q as i64;
+        let is_scaled = lazy_product(&[], &[]).is_scaled;
+        let factor = if is_scaled { (1 << 32) % QL } else { 1 };
+        let bound = BaseField::Q.cast_signed() - 1;
+        for values in setup_extremes(-bound, bound).chain(setup_extremes(0, bound)) {
+            let plain: Array<Elem, _> =
+                Array::from_fn(
+                    |i| Elem::new((i64::from(values[i]) * factor).rem_euclid(QL) as Int),
+                );
+            let values = if is_scaled {
+                values
+            } else {
+                values.map(|x| x.rem_euclid(bound + 1))
+            };
+            assert_eq!(
+                LazyProduct { values, is_scaled }.ntt_inverse().0,
+                montgomery::ntt_inverse(&plain, &ZETAS)
+            );
+        }
     }
 
     #[test]
