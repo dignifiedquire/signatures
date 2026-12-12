@@ -238,35 +238,40 @@ impl LazyProduct {
         self.is_scaled |= other.is_scaled;
     }
 
-    /// Returns Algorithm 42 `NTT^-1` of the sum.
-    pub(crate) fn ntt_inverse(&self) -> Polynomial {
+    /// Writes Algorithm 42 `NTT^-1` of the sum to `out`.
+    pub(crate) fn ntt_inverse_into(&self, out: &mut Polynomial) {
         #[cfg(all(
             target_arch = "aarch64",
             target_endian = "little",
             target_feature = "neon"
         ))]
         if self.is_scaled {
-            let mut out = Polynomial::default();
             neon::ntt_inverse_lazy(&self.values, &mut out.0);
-            return out;
+            return;
         }
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if self.is_scaled {
-            let mut out = Polynomial::default();
             #[allow(unsafe_code)]
             // SAFETY: only `assign_chunk` sets `is_scaled`, after detecting AVX2.
             unsafe {
                 avx2::ntt_inverse_lazy(&self.values, &mut out.0);
             }
-            return out;
+            return;
         }
 
         let mut plain = NttPolynomial::default();
         for (x, value) in plain.0.iter_mut().zip(&self.values) {
             *x = crate::algebra::Elem::new(value.cast_unsigned());
         }
-        plain.ntt_inverse()
+        *out = plain.ntt_inverse();
+    }
+
+    #[cfg(test)]
+    fn ntt_inverse(&self) -> Polynomial {
+        let mut out = Polynomial::default();
+        self.ntt_inverse_into(&mut out);
+        out
     }
 }
 
@@ -279,7 +284,7 @@ pub(crate) fn scalar_product_inverse<K: ArraySize>(
     let mut product = LazyProduct::ZERO;
     for (out, x) in out.0.iter_mut().zip(v.0.iter()) {
         product.assign(slice::from_ref(c), slice::from_ref(x));
-        *out = product.ntt_inverse();
+        product.ntt_inverse_into(out);
     }
     out
 }

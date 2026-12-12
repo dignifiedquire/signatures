@@ -38,7 +38,7 @@ impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
         let mut product = LazyProduct::ZERO;
         for (out, row) in out.0.iter_mut().zip(self.0.iter()) {
             product.assign(&row.0, &v.0);
-            *out = product.ntt_inverse();
+            product.ntt_inverse_into(out);
         }
         out
     }
@@ -56,7 +56,7 @@ impl<K: ArraySize, L: ArraySize> NttMatrix<K, L> {
             difference.assign(&row.0, &v.0);
             ct.assign(core::slice::from_ref(c), core::slice::from_ref(t));
             difference.subtract(&ct);
-            *out = difference.ntt_inverse();
+            difference.ntt_inverse_into(out);
         }
         out
     }
