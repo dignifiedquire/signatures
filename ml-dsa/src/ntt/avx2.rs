@@ -73,9 +73,10 @@ const fn scaling(scale: u64) -> (i32, i32) {
 }
 const _: () = assert!(scaling(1).0 == -ZETAS[1]);
 
+/// The factors of the last layer for the scaling by `256^-1`.
 const SCALING: (i32, i32) = scaling(INVERSE_256);
 
-/// The same for `256^-1 * 2^32`, the scaling of a lazy product.
+/// The factors of the last layer for `256^-1 * 2^32`, the scaling of a lazy product.
 #[allow(clippy::integer_division_remainder_used, reason = "constant")]
 const SCALING_LAZY: (i32, i32) = scaling(INVERSE_256 * 4_193_792 % Q as u64);
 
@@ -449,7 +450,7 @@ fn ntt_inverse_short_layers(a: __m256i, b: __m256i, i: usize) -> (__m256i, __m25
 // routine of mldsa-native does, so every coefficient is loaded and stored twice.
 #[target_feature(enable = "avx2")]
 pub(super) fn ntt(input: &Array<Elem, U256>, out: &mut Array<Elem, U256>) {
-    // The compiler adds an instruction to every product with a factor it knows.
+    // The compiler adds two instructions to every product with a factor it knows.
     let splats = core::hint::black_box(&NTT_SPLATS);
     let zetas = [splats.factor(1), splats.factor(2), splats.factor(3)];
 
@@ -516,7 +517,7 @@ fn ntt_inverse_avx2(
         x
     });
 
-    // The compiler adds an instruction to every product with a factor it knows.
+    // The compiler adds two instructions to every product with a factor it knows.
     let splats = core::hint::black_box(&NTT_INVERSE_SPLATS);
     let zetas = [splats.factor(3), splats.factor(2)];
     let scaling = core::hint::black_box(scaling);
