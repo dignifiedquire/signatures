@@ -4,7 +4,7 @@ use crate::{
     MlDsaParams,
     algebra::{AlgebraExt, NttMatrix, NttVector, Polynomial, Vector},
     hint::Hint,
-    ntt::{Ntt, NttInverse},
+    ntt::Ntt,
     param::SpecQ,
     params::Params,
     signing_steps,
@@ -22,7 +22,7 @@ struct Inputs<P: MlDsaParams> {
 }
 
 fn arithmetic<P: MlDsaParams>(input: &Inputs<P>) {
-    let w = (&input.matrix * &input.y.ntt()).ntt_inverse();
+    let w = input.matrix.mul_ntt_inverse(&input.y.ntt());
     black_box(w.power2round());
     black_box(w.high_bits::<P::TwoGamma2>());
 
